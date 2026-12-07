@@ -326,7 +326,13 @@ define_class!(
                         if !u.is_empty() { *tab.ivars().url.borrow_mut() = u; }
                     }
                     "loading" => tab.ivars().loading.set(wv.isLoading()),
-                    "estimatedProgress" => tab.ivars().progress.set(wv.estimatedProgress()),
+                    "estimatedProgress" => {
+                        // Progress ticks often: only touch the progress line and the strip.
+                        tab.ivars().progress.set(wv.estimatedProgress());
+                        if self.active_tab().map(|t| ptr::eq(&*t, &*tab)).unwrap_or(false) { self.layout_progress(); }
+                        self.ivars().strip.get().unwrap().setNeedsDisplay(true);
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -811,6 +817,7 @@ impl HushWindow {
             self.window().makeFirstResponder(Some(&wv));
         }
         crate::ext::tab_activated(&tab, prev.as_deref());
+        crate::ext::refresh_buttons(self);
     }
 
     pub fn ensure_webview(&self, tab: &HushTab, cfg: Option<&WKWebViewConfiguration>) -> Retained<WKWebView> {
@@ -1146,7 +1153,6 @@ impl HushWindow {
         shield.setToolTip(Some(&NSString::from_str(if on { "Trackers blocked on this site. Click to allow." } else { "Blocking is off for this site. Click to turn on." })));
         self.window().setTitle(&NSString::from_str(&tab.display_title()));
         self.layout_progress();
-        crate::ext::refresh_buttons(self);
     }
 
     pub fn show_downloads_button(&self) {

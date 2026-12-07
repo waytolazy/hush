@@ -39,8 +39,22 @@ pub fn font(size: f64) -> Retained<NSFont> {
     unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightRegular) }
 }
 
-/// SF Symbol rendered in a fixed color.
+thread_local! {
+    static SYMBOLS: std::cell::RefCell<std::collections::HashMap<(String, u64, u32), Option<Retained<NSImage>>>> = Default::default();
+}
+
+/// SF Symbol rendered in a fixed color (cached).
 pub fn symbol(name: &str, size: f64, color: u32) -> Option<Retained<NSImage>> {
+    let key = (name.to_string(), size.to_bits(), color);
+    if let Some(v) = SYMBOLS.with(|c| c.borrow().get(&key).cloned()) {
+        return v;
+    }
+    let img = make_symbol(name, size, color);
+    SYMBOLS.with(|c| c.borrow_mut().insert(key, img.clone()));
+    img
+}
+
+fn make_symbol(name: &str, size: f64, color: u32) -> Option<Retained<NSImage>> {
     unsafe {
         let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
         let sz = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, NSFontWeightRegular);

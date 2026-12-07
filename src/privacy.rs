@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::store;
 
 /// Bump when the bundled lists or the converter change.
-const LIST_VERSION: u32 = 2;
+const LIST_VERSION: u32 = 3;
 const CHUNK: usize = 4000;
 
 thread_local! {
@@ -247,6 +247,9 @@ fn convert_cosmetic(dom: &str, sel: &str, out: &mut Converted) {
     if sel.is_empty() || !sel.is_ascii() || sel.starts_with('+') || sel.starts_with('^') || BAD_SELECTOR.iter().any(|b| sel.contains(b)) || sel.contains('\\') {
         return;
     }
+    if sel.contains(":has(") {
+        return;
+    }
     if dom.is_empty() {
         out.css_generic.push(sel.to_string());
         return;
@@ -274,8 +277,12 @@ fn build_lists(allow: &[String]) -> Vec<(String, Vec<Value>)> {
         .collect();
 
     let mut css: Vec<Value> = vec![];
-    for chunk in el.css_generic.chunks(500) {
-        css.push(json!({"trigger": {"url-filter": ".*"}, "action": {"type": "css-display-none", "selector": chunk.join(", ")}}));
+    // Generic (every-site) cosmetic filters are skipped: thousands of selectors on every page
+    // slow down layout and break sites. Network blocking does the real work.
+    if std::env::var("HUSH_GENERIC_CSS").is_ok() {
+        for chunk in el.css_generic.chunks(500) {
+            css.push(json!({"trigger": {"url-filter": ".*"}, "action": {"type": "css-display-none", "selector": chunk.join(", ")}}));
+        }
     }
     css.extend(el.css_specific);
     css.extend(el.css_exc);
