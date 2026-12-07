@@ -1,0 +1,786 @@
+//! Application: delegate, menus, shared WebKit configuration, downloads, session.
+
+use std::cell::{OnceCell, RefCell};
+use std::path::PathBuf;
+use std::ptr;
+
+use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly, Message};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSScreen, NSWorkspace,
+};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSArray, NSData, NSDistributedNotificationCenter, NSError,
+    NSNotification, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURLResponse, NSUUID, NSURL,
+};
+use objc2_web_kit::{
+    WKDownload, WKDownloadDelegate, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler,
+    WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore,
+};
+
+use crate::store;
+use crate::window::HushWindow;
+
+pub const SAFARI_UA_SUFFIX: &str = "Version/26.0 Safari/605.1.15";
+const IDLE_DISCARD_SECS: f64 = 20.0 * 60.0;
+
+pub struct Download {
+    pub name: String,
+    pub path: PathBuf,
+    pub done: bool,
+    pub failed: bool,
+    pub dl: Retained<WKDownload>,
+}
+
+#[derive(Default)]
+struct State {
+    windows: Vec<Retained<HushWindow>>,
+    last_focused: Weak<HushWindow>,
+    downloads: Vec<Download>,
+    pending_urls: Vec<String>,
+    launched: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static SHARED: OnceCell<Shared> = const { OnceCell::new() };
+}
+
+struct Shared {
+    ucc: Retained<WKUserContentController>,
+    store: Retained<WKWebsiteDataStore>,
+    scheme: Retained<SchemeHandler>,
+    downloads: Retained<DownloadDelegate>,
+}
+
+pub fn windows() -> Vec<Retained<HushWindow>> {
+    STATE.with(|s| s.borrow().windows.clone())
+}
+
+pub fn front_window() -> Option<Retained<HushWindow>> {
+    STATE.with(|s| {
+        let s = s.borrow();
+        s.last_focused.load().filter(|w| s.windows.iter().any(|x| ptr::eq(&**x, &**w))).or_else(|| s.windows.last().cloned())
+    })
+}
+
+pub fn data_store() -> Retained<WKWebsiteDataStore> {
+    SHARED.with(|s| s.get().unwrap().store.clone())
+}
+
+pub fn user_content() -> Retained<WKUserContentController> {
+    SHARED.with(|s| s.get().unwrap().ucc.clone())
+}
+
+// ---------------- delegate ----------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HushAppDelegate"]
+    pub struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationWillFinishLaunching:))]
+        fn will_finish(&self, _n: &NSNotification) {
+            let mtm = self.mtm();
+            build_main_menu(mtm);
+        }
+
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish(&self, _n: &NSNotification) {
+            let mtm = self.mtm();
+            init_shared(mtm);
+            crate::privacy::install(&user_content());
+            crate::ext::init(mtm);
+            if !store::settings().imported_helium {
+                crate::import::run_first_time(mtm);
+            }
+            restore_session(mtm);
+            let pending: Vec<String> = STATE.with(|s| { let mut s = s.borrow_mut(); s.launched = true; std::mem::take(&mut s.pending_urls) });
+            for u in pending { open_url_anywhere(mtm, &u); }
+            start_timers(mtm);
+            dev_script();
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
+            let mtm = self.mtm();
+            for u in urls.iter() {
+                let Some(s) = u.absoluteString() else { continue };
+                let s = s.to_string();
+                let launched = STATE.with(|st| st.borrow().launched);
+                if launched { open_url_anywhere(mtm, &s); } else { STATE.with(|st| st.borrow_mut().pending_urls.push(s)); }
+            }
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, _app: &NSApplication, visible: bool) -> bool {
+            if !visible && windows().is_empty() { new_window(self.mtm(), false, true); }
+            true
+        }
+
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn quit_on_last(&self, _app: &NSApplication) -> bool { false }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _n: &NSNotification) { save_session(); }
+    }
+
+    impl AppDelegate {
+        #[unsafe(method(newTab:))]
+        fn a_new_tab(&self, _s: Option<&AnyObject>) {
+            match front_window() { Some(w) => w.new_tab_action(), None => { new_window(self.mtm(), false, true); } }
+        }
+
+        #[unsafe(method(newWindow:))]
+        fn a_new_window(&self, _s: Option<&AnyObject>) { new_window(self.mtm(), false, true); }
+
+        #[unsafe(method(newPrivateWindow:))]
+        fn a_new_private(&self, _s: Option<&AnyObject>) { new_window(self.mtm(), true, true); }
+
+        #[unsafe(method(makeDefaultBrowser:))]
+        fn a_default(&self, _s: Option<&AnyObject>) { make_default_browser(); }
+
+        #[unsafe(method(importHelium:))]
+        fn a_import(&self, _s: Option<&AnyObject>) { crate::import::run_interactive(self.mtm()); }
+
+        #[unsafe(method(clearBrowsingData:))]
+        fn a_clear(&self, _s: Option<&AnyObject>) { clear_browsing_data(self.mtm()); }
+
+        #[unsafe(method(showDownloadsFolder:))]
+        fn a_downloads(&self, _s: Option<&AnyObject>) {
+            NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(&downloads_dir().to_string_lossy())));
+        }
+
+        #[unsafe(method(revealDownload:))]
+        fn a_reveal(&self, sender: &NSMenuItem) {
+            let i = sender.tag() as usize;
+            let path = STATE.with(|s| s.borrow().downloads.get(i).map(|d| d.path.clone()));
+            if let Some(p) = path {
+                let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
+                NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+            }
+        }
+
+        #[unsafe(method(toggleExtension:))]
+        fn a_toggle_ext(&self, sender: &NSMenuItem) {
+            if let Some(obj) = sender.representedObject() {
+                if let Ok(s) = obj.downcast::<NSString>() { crate::ext::toggle_enabled(&s.to_string()); }
+            }
+        }
+
+        #[unsafe(method(openExtensionOptions:))]
+        fn a_ext_options(&self, sender: &NSMenuItem) {
+            if let Some(obj) = sender.representedObject() {
+                if let Ok(s) = obj.downcast::<NSString>() { crate::ext::open_options(&s.to_string()); }
+            }
+        }
+
+        #[unsafe(method(installExtensionFolder:))]
+        fn a_install_ext(&self, _s: Option<&AnyObject>) { crate::ext::install_from_folder(self.mtm()); }
+    }
+);
+
+impl AppDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+pub fn run() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let delegate = AppDelegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}
+
+// ---------------- windows & session ----------------
+
+pub fn new_window(mtm: MainThreadMarker, private: bool, with_tab: bool) -> Retained<HushWindow> {
+    let w = HushWindow::new(mtm, private);
+    STATE.with(|s| s.borrow_mut().windows.push(w.clone()));
+    crate::ext::window_opened(&w);
+    if with_tab {
+        w.new_tab_action();
+    }
+    w.show();
+    w
+}
+
+pub fn next_window_frame(mtm: MainThreadMarker) -> NSRect {
+    if let Some(w) = front_window() {
+        let f = w.window().frame();
+        return NSRect::new(NSPoint::new(f.origin.x + 24.0, f.origin.y - 24.0), f.size);
+    }
+    let screen = NSScreen::mainScreen(mtm).map(|s| s.visibleFrame()).unwrap_or(NSRect::new(NSPoint::ZERO, NSSize::new(1440.0, 900.0)));
+    let w = (screen.size.width * 0.86).min(1700.0);
+    let h = (screen.size.height * 0.9).min(1100.0);
+    NSRect::new(
+        NSPoint::new(screen.origin.x + (screen.size.width - w) / 2.0, screen.origin.y + (screen.size.height - h) / 2.0),
+        NSSize::new(w, h),
+    )
+}
+
+pub fn window_focused(w: &HushWindow) {
+    STATE.with(|s| s.borrow_mut().last_focused = Weak::from(w));
+}
+
+pub fn window_closing(w: &HushWindow) {
+    let remaining_normal = windows().iter().filter(|x| !ptr::eq(&***x, w) && !x.is_private()).count();
+    if !w.is_private() && remaining_normal == 0 {
+        // Last normal window: remember its tabs for next launch.
+        write_sessions(vec![w.session_tabs()]);
+    }
+    STATE.with(|s| s.borrow_mut().windows.retain(|x| !ptr::eq(&**x, w)));
+    crate::ext::window_closed(w);
+}
+
+fn sessions_path() -> PathBuf {
+    store::profile_dir().join("windows.json")
+}
+
+fn write_sessions(v: Vec<store::Session>) {
+    let data: Vec<serde_json::Value> = v
+        .iter()
+        .map(|s| serde_json::json!({"active": s.active, "tabs": s.tabs.iter().map(|t| serde_json::json!({"url": t.url, "title": t.title})).collect::<Vec<_>>()}))
+        .collect();
+    let tmp = sessions_path().with_extension("tmp");
+    if std::fs::write(&tmp, serde_json::to_vec(&data).unwrap_or_default()).is_ok() {
+        std::fs::rename(tmp, sessions_path()).ok();
+    }
+}
+
+pub fn save_session() {
+    let wins: Vec<store::Session> = windows().iter().filter(|w| !w.is_private() && w.tab_count() > 0).map(|w| w.session_tabs()).collect();
+    if !wins.is_empty() {
+        write_sessions(wins);
+    }
+}
+
+fn restore_session(mtm: MainThreadMarker) {
+    let saved: Vec<serde_json::Value> = std::fs::read(sessions_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut any = false;
+    for win in saved {
+        let tabs: Vec<(String, String)> = win["tabs"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|t| (t["url"].as_str().unwrap_or("").to_string(), t["title"].as_str().unwrap_or("").to_string()))
+                    .filter(|(u, _)| !u.starts_with("webkit-extension://"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if tabs.is_empty() {
+            continue;
+        }
+        let w = new_window(mtm, false, false);
+        for (u, t) in &tabs {
+            w.add_lazy_tab(u, t);
+        }
+        let active = win["active"].as_u64().unwrap_or(0) as usize;
+        w.activate(active.min(tabs.len() - 1));
+        any = true;
+    }
+    if !any {
+        new_window(mtm, false, true);
+    }
+}
+
+fn open_url_anywhere(mtm: MainThreadMarker, url: &str) {
+    let w = windows().into_iter().rev().find(|w| !w.is_private()).unwrap_or_else(|| new_window(mtm, false, false));
+    w.open_in_new_tab(url, true);
+    w.show();
+}
+
+pub fn bookmarks_changed() {
+    for w in windows() {
+        w.bookmarks_changed();
+    }
+}
+
+/// Dev-only: HUSH_DEV_SCRIPT="popup:<ext-id>;open:<url>" runs steps 5s after launch.
+fn dev_script() {
+    if let Ok(s2) = std::env::var("HUSH_DEV_SCRIPT2") {
+        let later = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+            let Some(w) = front_window() else { return };
+            for step in s2.split(';') {
+                if let Some(id) = step.strip_prefix("popupstate:") {
+                    if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) }
+                }
+            }
+        });
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(22.0, false, &later) };
+    }
+    let Ok(script) = std::env::var("HUSH_DEV_SCRIPT") else { return };
+    let block = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+        for step in script.split(';') {
+            let Some(w) = front_window() else { return };
+            match step.split_once(':') {
+                Some(("popup", id)) => if let Some(t) = w.active_tab() { crate::ext::perform_action(id, &t) },
+                Some(("open", u)) => w.open_in_new_tab(u, true),
+                Some(("options", id)) => crate::ext::open_options(id),
+                Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
+                _ => {}
+            }
+        }
+    });
+    unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(12.0, false, &block) };
+}
+
+fn start_timers(_mtm: MainThreadMarker) {
+    // Every minute: discard idle background tabs; every 30s: save session.
+    let discard = RcBlock::new(|_t: std::ptr::NonNull<NSTimer>| {
+        for w in windows() {
+            w.discard_idle(IDLE_DISCARD_SECS);
+        }
+    });
+    let save = RcBlock::new(|_t: std::ptr::NonNull<NSTimer>| save_session());
+    unsafe {
+        let t1 = NSTimer::scheduledTimerWithTimeInterval_repeats_block(60.0, true, &discard);
+        t1.setTolerance(10.0);
+        let t2 = NSTimer::scheduledTimerWithTimeInterval_repeats_block(30.0, true, &save);
+        t2.setTolerance(5.0);
+    }
+}
+
+// ---------------- shared WebKit config ----------------
+
+fn init_shared(mtm: MainThreadMarker) {
+    let ucc = unsafe { WKUserContentController::new(mtm) };
+    let msg = MessageHandler::new(mtm);
+    unsafe {
+        ucc.addScriptMessageHandler_name(ProtocolObject::from_ref(&*msg), ns_string!("hush"));
+        // Global Privacy Control signal for every frame.
+        let gpc = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            ns_string!("try{Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true})}catch(e){}"),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+        );
+        ucc.addUserScript(&gpc);
+    }
+    let id = store::settings().data_store_id.unwrap_or_else(|| {
+        let id = NSUUID::new().UUIDString().to_string();
+        store::update_settings(|s| s.data_store_id = Some(id.clone()));
+        id
+    });
+    let uuid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&id)).unwrap_or_else(NSUUID::new);
+    let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&uuid, mtm) };
+    let scheme = SchemeHandler::new(mtm);
+    let downloads = DownloadDelegate::new(mtm);
+    SHARED.with(|s| {
+        let _ = s.set(Shared { ucc, store, scheme, downloads });
+    });
+    std::mem::forget(msg);
+}
+
+pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
+    let mtm = MainThreadMarker::new().unwrap();
+    SHARED.with(|s| {
+        let sh = s.get().expect("shared config");
+        unsafe {
+            let cfg = WKWebViewConfiguration::new(mtm);
+            cfg.setUserContentController(&sh.ucc);
+            if private {
+                cfg.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+            } else {
+                cfg.setWebsiteDataStore(&sh.store);
+                if let Some(c) = crate::ext::controller() { cfg.setWebExtensionController(Some(&c)); }
+            }
+            cfg.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*sh.scheme)), ns_string!("hush"));
+            cfg.setApplicationNameForUserAgent(Some(&NSString::from_str(SAFARI_UA_SUFFIX)));
+            let prefs = cfg.preferences();
+            prefs.setJavaScriptCanOpenWindowsAutomatically(false);
+            prefs.setFraudulentWebsiteWarningEnabled(true);
+            prefs.setElementFullscreenEnabled(true);
+            prefs.setTabFocusesLinks(false);
+            cfg.defaultWebpagePreferences().setAllowsContentJavaScript(true);
+            cfg.setAllowsAirPlayForMediaPlayback(true);
+            cfg.setSuppressesIncrementalRendering(false);
+            cfg
+        }
+    })
+}
+
+// ---------------- hush:// pages ----------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HushSchemeHandler"]
+    struct SchemeHandler;
+
+    unsafe impl NSObjectProtocol for SchemeHandler {}
+
+    unsafe impl WKURLSchemeHandler for SchemeHandler {
+        #[unsafe(method(webView:startURLSchemeTask:))]
+        fn start(&self, _wv: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            unsafe {
+                let req = task.request();
+                let Some(url) = req.URL() else { return };
+                let html = newtab_html();
+                let data = NSData::with_bytes(html.as_bytes());
+                let resp = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
+                    NSURLResponse::alloc(), &url, Some(ns_string!("text/html")), data.length() as isize, Some(ns_string!("utf-8")));
+                task.didReceiveResponse(&resp);
+                task.didReceiveData(&data);
+                task.didFinish();
+            }
+        }
+
+        #[unsafe(method(webView:stopURLSchemeTask:))]
+        fn stop(&self, _wv: &WKWebView, _task: &ProtocolObject<dyn WKURLSchemeTask>) {}
+    }
+);
+
+impl SchemeHandler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+fn newtab_html() -> String {
+    let json = serde_json::to_string(&store::shortcuts()).unwrap_or_else(|_| "[]".into()).replace('<', "\\u003c");
+    include_str!("../assets/newtab.html").replace("__SHORTCUTS__", &json)
+}
+
+pub fn error_page(url: &str, msg: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    format!(
+        r#"<!doctype html><meta charset=utf-8><title>Can't open page</title><style>
+        html,body{{margin:0;height:100%;background:#000;color:#ddd;font:14px -apple-system,sans-serif;display:flex;align-items:center;justify-content:center}}
+        div{{max-width:520px;padding:24px}} h1{{font-size:20px;font-weight:600;margin:0 0 10px;color:#f2f2f2}}
+        p{{color:#8a8a8a;line-height:1.5;word-break:break-all}} a{{color:#8ea6ff}}</style>
+        <div><h1>Can't open this page</h1><p>{}</p><p>{}</p><p><a href="{}">Try again</a></p></div>"#,
+        esc(msg), esc(url), esc(url)
+    )
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HushMessageHandler"]
+    struct MessageHandler;
+
+    unsafe impl NSObjectProtocol for MessageHandler {}
+
+    unsafe impl WKScriptMessageHandler for MessageHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn receive(&self, _ucc: &WKUserContentController, msg: &WKScriptMessage) {
+            unsafe {
+                // Only our own hush:// pages may talk to the browser.
+                let frame = msg.frameInfo();
+                let scheme = frame.request().URL().and_then(|u| u.scheme()).map(|s| s.to_string()).unwrap_or_default();
+                if scheme != "hush" || !frame.isMainFrame() { return; }
+                let body = msg.body();
+                let Some(dict) = body.downcast_ref::<objc2_foundation::NSDictionary>() else { return };
+                let dict: &objc2_foundation::NSDictionary<NSString, AnyObject> = &*(dict as *const objc2_foundation::NSDictionary as *const objc2_foundation::NSDictionary<NSString, AnyObject>);
+                let cmd = dict.objectForKey(ns_string!("cmd")).and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string());
+                let data = dict.objectForKey(ns_string!("data")).and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string());
+                if cmd.as_deref() == Some("shortcuts") {
+                    if let Some(d) = data {
+                        if let Ok(v) = serde_json::from_str::<Vec<store::Shortcut>>(&d) {
+                            let v: Vec<_> = v.into_iter().filter(|s| s.url.starts_with("http")).take(20).collect();
+                            store::set_shortcuts(&v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+);
+
+impl MessageHandler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+// ---------------- downloads ----------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HushDownloadDelegate"]
+    struct DownloadDelegate;
+
+    unsafe impl NSObjectProtocol for DownloadDelegate {}
+
+    unsafe impl WKDownloadDelegate for DownloadDelegate {
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        fn decide(&self, dl: &WKDownload, _resp: &NSURLResponse, name: &NSString, done: &block2::DynBlock<dyn Fn(*mut NSURL)>) {
+            let path = unique_path(&sanitize(&name.to_string()));
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                if let Some(d) = s.downloads.iter_mut().find(|d| ptr::eq(&*d.dl, dl)) {
+                    d.name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    d.path = path.clone();
+                }
+            });
+            done.call((Retained::as_ptr(&url) as *mut NSURL,));
+        }
+
+        #[unsafe(method(downloadDidFinish:))]
+        fn finished(&self, dl: &WKDownload) {
+            let path = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.downloads.iter_mut().find(|d| ptr::eq(&*d.dl, dl)).map(|d| { d.done = true; d.path.clone() })
+            });
+            if let Some(p) = path {
+                // Makes the Dock's Downloads stack bounce, like Safari.
+                unsafe {
+                    NSDistributedNotificationCenter::defaultCenter().postNotificationName_object(
+                        ns_string!("com.apple.DownloadFileFinished"), Some(&NSString::from_str(&p.to_string_lossy())));
+                }
+            }
+        }
+
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        fn failed(&self, dl: &WKDownload, _e: &NSError, _r: Option<&NSData>) {
+            STATE.with(|s| {
+                if let Some(d) = s.borrow_mut().downloads.iter_mut().find(|d| ptr::eq(&*d.dl, dl)) { d.failed = true; }
+            });
+        }
+    }
+);
+
+impl DownloadDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+pub fn track_download(dl: &WKDownload) {
+    SHARED.with(|s| unsafe { dl.setDelegate(Some(ProtocolObject::from_ref(&*s.get().unwrap().downloads))) });
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.downloads.push(Download { name: "Downloading…".into(), path: PathBuf::new(), done: false, failed: false, dl: dl.retain() });
+        if s.downloads.len() > 20 { s.downloads.remove(0); }
+    });
+    for w in windows() {
+        w.show_downloads_button();
+    }
+}
+
+fn downloads_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads")
+}
+
+fn sanitize(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c == '/' || c == ':' || c.is_control() { '_' } else { c }).collect();
+    let n = n.trim_start_matches('.').trim().to_string();
+    if n.is_empty() { "download".into() } else { n }
+}
+
+fn unique_path(name: &str) -> PathBuf {
+    let dir = downloads_dir();
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (1..1000).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap_or(p)
+}
+
+pub fn downloads_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    STATE.with(|s| {
+        for (i, d) in s.borrow().downloads.iter().enumerate().rev() {
+            let status = if d.failed { "  (failed)" } else if d.done { "" } else { "  (downloading)" };
+            let item = menu_item(mtm, &format!("{}{}", d.name, status), Some(sel!(revealDownload:)), "");
+            item.setTag(i as isize);
+            menu.addItem(&item);
+        }
+    });
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&menu_item(mtm, "Open Downloads Folder", Some(sel!(showDownloadsFolder:)), ""));
+    menu
+}
+
+// ---------------- menus ----------------
+
+fn menu_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, key: &str) -> Retained<NSMenuItem> {
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), action, &NSString::from_str(key))
+    }
+}
+
+fn add(menu: &NSMenu, mtm: MainThreadMarker, title: &str, action: &str, key: &str, mods: NSEventModifierFlags) -> Retained<NSMenuItem> {
+    let item = menu_item(mtm, title, Some(Sel::register(&std::ffi::CString::new(action).unwrap())), key);
+    item.setKeyEquivalentModifierMask(mods);
+    menu.addItem(&item);
+    item
+}
+
+fn submenu(main: &NSMenu, mtm: MainThreadMarker, title: &str) -> Retained<NSMenu> {
+    let item = menu_item(mtm, title, None, "");
+    let m = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+    item.setSubmenu(Some(&m));
+    main.addItem(&item);
+    m
+}
+
+fn build_main_menu(mtm: MainThreadMarker) {
+    let cmd = NSEventModifierFlags::Command;
+    let cmd_shift = cmd | NSEventModifierFlags::Shift;
+    let cmd_opt = cmd | NSEventModifierFlags::Option;
+    let ctrl = NSEventModifierFlags::Control;
+    let main = NSMenu::new(mtm);
+
+    let app = submenu(&main, mtm, "Hush");
+    add(&app, mtm, "About Hush", "orderFrontStandardAboutPanel:", "", cmd);
+    app.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&app, mtm, "Make Hush the Default Browser", "makeDefaultBrowser:", "", cmd);
+    add(&app, mtm, "Import from Helium…", "importHelium:", "", cmd);
+    add(&app, mtm, "Clear Browsing Data…", "clearBrowsingData:", "\u{8}", cmd_shift);
+    app.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&app, mtm, "Hide Hush", "hide:", "h", cmd);
+    add(&app, mtm, "Hide Others", "hideOtherApplications:", "h", cmd_opt);
+    add(&app, mtm, "Show All", "unhideAllApplications:", "", cmd);
+    app.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&app, mtm, "Quit Hush", "terminate:", "q", cmd);
+
+    let file = submenu(&main, mtm, "File");
+    add(&file, mtm, "New Tab", "newTab:", "t", cmd);
+    add(&file, mtm, "New Window", "newWindow:", "n", cmd);
+    add(&file, mtm, "New Private Window", "newPrivateWindow:", "n", cmd_shift);
+    add(&file, mtm, "Reopen Closed Tab", "reopenClosedTab:", "t", cmd_shift);
+    add(&file, mtm, "Open Location…", "focusLocation:", "l", cmd);
+    file.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&file, mtm, "Close Tab", "closeTab:", "w", cmd);
+    add(&file, mtm, "Close Window", "performClose:", "w", cmd_shift);
+
+    let edit = submenu(&main, mtm, "Edit");
+    add(&edit, mtm, "Undo", "undo:", "z", cmd);
+    add(&edit, mtm, "Redo", "redo:", "z", cmd_shift);
+    edit.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&edit, mtm, "Cut", "cut:", "x", cmd);
+    add(&edit, mtm, "Copy", "copy:", "c", cmd);
+    add(&edit, mtm, "Paste", "paste:", "v", cmd);
+    add(&edit, mtm, "Paste and Match Style", "pasteAsPlainText:", "v", cmd_opt | NSEventModifierFlags::Shift);
+    add(&edit, mtm, "Select All", "selectAll:", "a", cmd);
+    edit.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&edit, mtm, "Copy Page URL", "copyPageURL:", "c", cmd_shift);
+    add(&edit, mtm, "Find…", "findInPage:", "f", cmd);
+    add(&edit, mtm, "Find Next", "findNextMatch:", "g", cmd);
+    add(&edit, mtm, "Find Previous", "findPreviousMatch:", "g", cmd_shift);
+
+    let view = submenu(&main, mtm, "View");
+    add(&view, mtm, "Reload Page", "hushReload:", "r", cmd);
+    add(&view, mtm, "Reload Ignoring Cache", "hushHardReload:", "r", cmd_shift);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&view, mtm, "Zoom In", "zoomIn:", "=", cmd);
+    add(&view, mtm, "Zoom Out", "zoomOut:", "-", cmd);
+    add(&view, mtm, "Actual Size", "zoomReset:", "0", cmd);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&view, mtm, "Toggle Bookmarks Bar", "toggleBookmarksBar:", "b", cmd_shift);
+    add(&view, mtm, "Toggle Tracker Blocking for Site", "toggleShield:", "", cmd);
+    add(&view, mtm, "Enter Full Screen", "toggleFullScreen:", "f", cmd | ctrl);
+
+    let hist = submenu(&main, mtm, "History");
+    add(&hist, mtm, "Back", "hushBack:", "[", cmd);
+    add(&hist, mtm, "Forward", "hushForward:", "]", cmd);
+
+    let bm = submenu(&main, mtm, "Bookmarks");
+    add(&bm, mtm, "Bookmark This Page", "bookmarkPage:", "d", cmd);
+
+    let win = submenu(&main, mtm, "Window");
+    add(&win, mtm, "Minimize", "performMiniaturize:", "m", cmd);
+    add(&win, mtm, "Zoom", "performZoom:", "", cmd);
+    win.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&win, mtm, "Show Next Tab", "nextTab:", "\t", ctrl);
+    add(&win, mtm, "Show Previous Tab", "previousTab:", "\t", ctrl | NSEventModifierFlags::Shift);
+    add(&win, mtm, "Next Tab", "nextTab:", "}", cmd);
+    add(&win, mtm, "Previous Tab", "previousTab:", "{", cmd);
+    add(&win, mtm, "Next Tab ", "nextTab:", "\u{f703}", cmd_opt);
+    add(&win, mtm, "Previous Tab ", "previousTab:", "\u{f702}", cmd_opt);
+    for i in 1..=9 {
+        let it = add(&win, mtm, &format!("Tab {i}"), "selectTabByTag:", &i.to_string(), cmd);
+        it.setTag(i);
+    }
+    win.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&win, mtm, "Downloads", "showDownloadsFolder:", "j", cmd_opt);
+
+    let app_obj = NSApplication::sharedApplication(mtm);
+    app_obj.setMainMenu(Some(&main));
+    app_obj.setWindowsMenu(Some(&win));
+}
+
+/// The "⋯" toolbar menu.
+pub fn overflow_menu(mtm: MainThreadMarker, _private: bool) -> Retained<NSMenu> {
+    let none = NSEventModifierFlags::empty();
+    let m = NSMenu::new(mtm);
+    add(&m, mtm, "New Tab", "newTab:", "", none);
+    add(&m, mtm, "New Window", "newWindow:", "", none);
+    add(&m, mtm, "New Private Window", "newPrivateWindow:", "", none);
+    m.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&m, mtm, "Find in Page…", "findInPage:", "", none);
+    add(&m, mtm, "Toggle Bookmarks Bar", "toggleBookmarksBar:", "", none);
+    add(&m, mtm, "Downloads", "showDownloadsFolder:", "", none);
+    let ext = submenu(&m, mtm, "Extensions");
+    crate::ext::fill_menu(&ext, mtm);
+    m.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&m, mtm, "Clear Browsing Data…", "clearBrowsingData:", "", none);
+    add(&m, mtm, "Import from Helium…", "importHelium:", "", none);
+    add(&m, mtm, "Make Hush the Default Browser", "makeDefaultBrowser:", "", none);
+    m.addItem(&NSMenuItem::separatorItem(mtm));
+    let profile = menu_item(mtm, &format!("Profile: {}", store::PROFILE), None, "");
+    profile.setEnabled(false);
+    m.addItem(&profile);
+    m
+}
+
+// ---------------- system integration ----------------
+
+fn make_default_browser() {
+    let ws = NSWorkspace::sharedWorkspace();
+    let app_url = objc2_foundation::NSBundle::mainBundle().bundleURL();
+    for scheme in ["http", "https"] {
+        let block = RcBlock::new(|_e: *mut NSError| {});
+        unsafe { ws.setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(&app_url, &NSString::from_str(scheme), Some(&block)) };
+    }
+    let block = RcBlock::new(|_e: *mut NSError| {});
+    if let Some(html) = objc2_uniform_type_html() {
+        unsafe { ws.setDefaultApplicationAtURL_toOpenContentType_completionHandler(&app_url, &html, Some(&block)) };
+    }
+}
+
+fn objc2_uniform_type_html() -> Option<Retained<objc2_uniform_type_identifiers::UTType>> {
+    unsafe { objc2_uniform_type_identifiers::UTType::typeWithIdentifier(ns_string!("public.html")) }
+}
+
+fn clear_browsing_data(mtm: MainThreadMarker) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(ns_string!("Clear browsing data?"));
+    alert.setInformativeText(ns_string!("Removes history, cookies, site data, cache and favicons for the root profile. Bookmarks and shortcuts are kept. You will be signed out of websites."));
+    alert.addButtonWithTitle(ns_string!("Clear"));
+    alert.addButtonWithTitle(ns_string!("Cancel"));
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return;
+    }
+    store::clear_history();
+    crate::favicon::clear();
+    unsafe {
+        let types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
+        let since = objc2_foundation::NSDate::distantPast();
+        let done = RcBlock::new(|| {});
+        data_store().removeDataOfTypes_modifiedSince_completionHandler(&types, &since, &done);
+    }
+}
+

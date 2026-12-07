@@ -1,0 +1,85 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>New Tab</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;color:#e8e8e8;font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;-webkit-user-select:none;user-select:none;overflow:hidden}
+#grid{position:absolute;inset:0;display:flex;flex-wrap:wrap;align-content:center;justify-content:center;gap:8px;padding:0 15%}
+.tile{width:112px;height:112px;border-radius:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;cursor:pointer;position:relative;text-decoration:none;color:#e8e8e8}
+.tile:hover{background:#121212}
+.icon{width:48px;height:48px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:500;background:#161616;color:#d8d8d8}
+.add .icon{background:transparent;font-size:28px;font-weight:200}
+.name{max-width:96px;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.x{position:absolute;top:6px;right:6px;width:20px;height:20px;border-radius:50%;background:#222;color:#bbb;display:none;align-items:center;justify-content:center;font-size:12px}
+body.edit .x{display:flex}
+body.edit .tile:not(.add){animation:j .25s infinite alternate}
+@keyframes j{from{transform:rotate(-1deg)}to{transform:rotate(1deg)}}
+#pen{position:fixed;right:20px;bottom:20px;width:40px;height:40px;border-radius:50%;background:#141414;border:0;color:#cfcfcf;display:flex;align-items:center;justify-content:center;cursor:pointer}
+#pen:hover{background:#1e1e1e}
+body.edit #pen{background:#e8e8e8;color:#000}
+#dlg{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center}
+#dlg.on{display:flex}
+form{width:360px;background:#0c0c0c;border:1px solid #262626;border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:10px}
+h3{margin:0 0 6px;font-size:15px;font-weight:600}
+label{font-size:12px;color:#8a8a8a}
+input{background:#000;border:1px solid #2a2a2a;border-radius:6px;color:#eee;padding:8px 10px;font:inherit;outline:none;-webkit-user-select:text}
+input:focus{border-color:#5b7cfa}
+.row{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
+button.b{border:1px solid #2a2a2a;background:#111;color:#ddd;border-radius:6px;padding:7px 14px;font:inherit;cursor:pointer}
+button.b.p{background:#e8e8e8;color:#000;border-color:#e8e8e8}
+</style></head>
+<body>
+<div id="grid"></div>
+<button id="pen" title="Edit shortcuts"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M11.7 1.3a1 1 0 0 1 1.4 0l1.6 1.6a1 1 0 0 1 0 1.4L5.5 13.5 2 14l.5-3.5 9.2-9.2z"/></svg></button>
+<div id="dlg"><form id="f">
+<h3 id="ft">Add shortcut</h3>
+<label>Name</label><input id="n" autocomplete="off">
+<label>URL</label><input id="u" autocomplete="off" required>
+<div class="row"><button type="button" class="b" id="c">Cancel</button><button class="b p">Done</button></div>
+</form></div>
+<script>
+let S = __SHORTCUTS__;
+const $ = id => document.getElementById(id);
+let editing = -1;
+function post(){ window.webkit.messageHandlers.hush.postMessage({cmd:"shortcuts", data:JSON.stringify(S)}); }
+function host(u){ try{ return new URL(u).hostname.replace(/^www\./,""); }catch(e){ return u; } }
+function render(){
+  const g = $("grid"); g.textContent = "";
+  S.forEach((s,i)=>{
+    const a = document.createElement("a"); a.className="tile"; a.href=s.url;
+    const ic = document.createElement("div"); ic.className="icon"; ic.textContent=(s.title||host(s.url)||"?").trim()[0].toUpperCase();
+    const n = document.createElement("div"); n.className="name"; n.textContent=s.title||host(s.url);
+    const x = document.createElement("div"); x.className="x"; x.textContent="✕";
+    x.onclick = e => { e.preventDefault(); e.stopPropagation(); S.splice(i,1); post(); render(); };
+    a.onclick = e => { if(document.body.classList.contains("edit")){ e.preventDefault(); open(i); } };
+    a.append(ic,n,x); g.append(a);
+  });
+  if(S.length < 20){
+    const a = document.createElement("div"); a.className="tile add";
+    a.innerHTML='<div class="icon">+</div><div class="name">Add shortcut</div>';
+    a.onclick = () => open(-1); g.append(a);
+  }
+}
+function open(i){
+  editing=i; $("ft").textContent = i<0 ? "Add shortcut" : "Edit shortcut";
+  $("n").value = i<0 ? "" : S[i].title; $("u").value = i<0 ? "" : S[i].url;
+  $("dlg").classList.add("on"); setTimeout(()=>$(i<0?"n":"u").focus(),0);
+}
+function close(){ $("dlg").classList.remove("on"); }
+$("c").onclick = close;
+$("dlg").onclick = e => { if(e.target.id==="dlg") close(); };
+document.onkeydown = e => { if(e.key==="Escape") close(); };
+$("f").onsubmit = e => {
+  e.preventDefault();
+  let u = $("u").value.trim(); if(!u) return;
+  if(!/^[a-z][a-z0-9+.-]*:/i.test(u)) u = "https://" + u;
+  if(!/^https?:/i.test(u)) return;
+  const s = {title:$("n").value.trim() || host(u), url:u};
+  if(editing<0) S.push(s); else S[editing]=s;
+  post(); close(); render();
+};
+$("pen").onclick = () => document.body.classList.toggle("edit");
+render();
+</script>
+</body></html>

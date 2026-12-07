@@ -1,0 +1,476 @@
+//! Built-in tracker/ad blocking (EasyList + EasyPrivacy + Peter Lowe, converted to WebKit
+//! content rule lists), per-site allowlist, and HTTPS-upgrade bookkeeping.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::Message;
+use objc2_foundation::MainThreadMarker;
+use objc2_foundation::{NSError, NSString};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKUserContentController};
+use serde_json::{json, Value};
+
+use crate::store;
+
+/// Bump when the bundled lists or the converter change.
+const LIST_VERSION: u32 = 2;
+const CHUNK: usize = 4000;
+
+thread_local! {
+    static HTTP_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static ACTIVE: RefCell<Vec<Retained<WKContentRuleList>>> = const { RefCell::new(Vec::new()) };
+    static COMPILING: RefCell<bool> = const { RefCell::new(false) };
+}
+
+// ---------------- HTTPS upgrade ----------------
+
+pub fn should_upgrade(url: &str) -> bool {
+    let host = crate::urlutil::host_of(url);
+    !HTTP_HOSTS.with(|h| h.borrow().contains(&host))
+}
+
+pub fn remember_http(host: &str) {
+    HTTP_HOSTS.with(|h| h.borrow_mut().insert(host.to_string()));
+}
+
+// ---------------- allowlist ----------------
+
+pub fn is_allowed(host: &str) -> bool {
+    let h = host.trim_start_matches("www.");
+    store::settings().blocker_allowlist.iter().any(|a| a == h)
+}
+
+pub fn toggle_allow(host: &str) {
+    let h = host.trim_start_matches("www.").to_string();
+    store::update_settings(|s| {
+        if let Some(i) = s.blocker_allowlist.iter().position(|a| *a == h) {
+            s.blocker_allowlist.remove(i);
+        } else {
+            s.blocker_allowlist.push(h.clone());
+        }
+    });
+    install(&crate::app::user_content());
+}
+
+// ---------------- list conversion ----------------
+
+fn esc_host(h: &str) -> String {
+    h.replace('.', "\\.")
+}
+
+fn pattern_to_regex(p: &str) -> Option<String> {
+    let mut s = p;
+    let mut out = String::new();
+    if !s.is_ascii() || s.contains(['{', '}', '\\']) {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("||") {
+        // ||host^ or ||host/path
+        let host_end = rest.find(['^', '/', '*', ':', '?']).unwrap_or(rest.len());
+        let host = &rest[..host_end];
+        if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+            return None;
+        }
+        out.push_str("^[^:]+://+([^:/]+\\.)?");
+        out.push_str(&esc_host(host));
+        let mut tail = &rest[host_end..];
+        if let Some(t) = tail.strip_prefix('^') {
+            out.push_str("[:/]");
+            tail = t;
+        }
+        s = tail;
+    } else if let Some(rest) = s.strip_prefix('|') {
+        out.push('^');
+        s = rest;
+    } else if s.len() < 5 {
+        return None; // too generic
+    }
+    let end = s.ends_with('|');
+    if end {
+        s = &s[..s.len() - 1];
+    }
+    if s.contains('|') {
+        return None;
+    }
+    let n = s.len();
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '*' => out.push_str(".*"),
+            '^' => {
+                if i + 1 == n && !end {
+                    // separator at the very end: match separator or nothing (prefix match)
+                } else {
+                    out.push_str("[^-.%a-zA-Z0-9_]");
+                }
+            }
+            '.' | '+' | '?' | '(' | ')' | '[' | ']' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    if end {
+        out.push('$');
+    }
+    while out.starts_with(".*") {
+        out.drain(..2);
+    }
+    if out.is_empty() || out == "^" {
+        return None;
+    }
+    Some(out)
+}
+
+fn domains(list: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let mut inc = vec![];
+    let mut exc = vec![];
+    for d in list.split(['|', ',']) {
+        let d = d.trim();
+        if d.is_empty() {
+            continue;
+        }
+        if d.contains(['/', '*']) || !d.is_ascii() {
+            return None;
+        }
+        match d.strip_prefix('~') {
+            Some(x) => exc.push(format!("*{}", x.to_ascii_lowercase())),
+            None => inc.push(format!("*{}", d.to_ascii_lowercase())),
+        }
+    }
+    if !inc.is_empty() && !exc.is_empty() {
+        return None;
+    }
+    Some((inc, exc))
+}
+
+struct Converted {
+    net: Vec<Value>,
+    net_exc: Vec<Value>,
+    css_generic: Vec<String>,
+    css_specific: Vec<Value>,
+    css_exc: Vec<Value>,
+}
+
+fn convert(text: &str, out: &mut Converted) {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+            continue;
+        }
+        if let Some(idx) = line.find("##") {
+            convert_cosmetic(&line[..idx], &line[idx + 2..], out);
+            continue;
+        }
+        if line.contains("#@#") || line.contains("#?#") || line.contains("#$#") || line.contains("#%#") {
+            continue;
+        }
+        let (exception, body) = match line.strip_prefix("@@") {
+            Some(b) => (true, b),
+            None => (false, line),
+        };
+        if body.starts_with('/') && body.ends_with('/') {
+            continue; // raw regex
+        }
+        let (pat, opts) = match body.rfind('$') {
+            Some(i) if body[i + 1..].chars().all(|c| c.is_ascii_alphanumeric() || "~=|,-._".contains(c)) => (&body[..i], &body[i + 1..]),
+            _ => (body, ""),
+        };
+        let mut trigger = serde_json::Map::new();
+        let mut types: Vec<&str> = vec![];
+        let mut doc_exception = false;
+        let mut skip = false;
+        for o in opts.split(',').filter(|o| !o.is_empty()) {
+            match o {
+                "third-party" | "3p" => { trigger.insert("load-type".into(), json!(["third-party"])); }
+                "~third-party" | "1p" | "first-party" | "~3p" => { trigger.insert("load-type".into(), json!(["first-party"])); }
+                "script" => types.push("script"),
+                "image" => types.push("image"),
+                "stylesheet" | "css" => types.push("style-sheet"),
+                "font" => types.push("font"),
+                "media" => types.push("media"),
+                "subdocument" | "frame" => types.push("document"),
+                "xmlhttprequest" | "xhr" => types.push("fetch"),
+                "websocket" => types.push("websocket"),
+                "ping" | "beacon" => types.push("ping"),
+                "other" => types.push("other"),
+                "popup" => types.push("popup"),
+                "match-case" => { trigger.insert("url-filter-is-case-sensitive".into(), json!(true)); }
+                "important" | "all" => {}
+                "document" | "doc" if exception => doc_exception = true,
+                "elemhide" | "ehide" | "generichide" | "ghide" if exception => doc_exception = true,
+                _ if o.starts_with("domain=") => match domains(&o[7..]) {
+                    Some((inc, exc)) => {
+                        if !inc.is_empty() { trigger.insert("if-domain".into(), json!(inc)); }
+                        if !exc.is_empty() { trigger.insert("unless-domain".into(), json!(exc)); }
+                    }
+                    None => skip = true,
+                },
+                _ => skip = true,
+            }
+        }
+        if skip {
+            continue;
+        }
+        if exception && doc_exception {
+            // Whole-site exception (e.g. @@||site.com^$document): turn blocking off on that site.
+            if let Some(host) = pat.strip_prefix("||").map(|r| r.trim_end_matches(['^', '/'])) {
+                if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+                    let r = json!({"trigger": {"url-filter": ".*", "if-domain": [format!("*{host}")]}, "action": {"type": "ignore-previous-rules"}});
+                    out.net_exc.push(r.clone());
+                    out.css_exc.push(r);
+                }
+            }
+            continue;
+        }
+        let Some(re) = pattern_to_regex(pat) else { continue };
+        trigger.insert("url-filter".into(), json!(re));
+        if !types.is_empty() {
+            trigger.insert("resource-type".into(), json!(types));
+        }
+        let action = if exception { "ignore-previous-rules" } else { "block" };
+        let rule = json!({"trigger": Value::Object(trigger), "action": {"type": action}});
+        if exception { out.net_exc.push(rule) } else { out.net.push(rule) }
+    }
+}
+
+const BAD_SELECTOR: &[&str] = &[
+    ":-abp-", ":has-text", ":contains", ":xpath", ":upward", ":remove", ":style", ":matches-", ":min-text-length",
+    ":watch-attr", ":others", ":if", ":nth-ancestor", "+js(", ":matches-path", ":-webkit", "::",
+];
+
+fn convert_cosmetic(dom: &str, sel: &str, out: &mut Converted) {
+    let sel = sel.trim();
+    if sel.is_empty() || !sel.is_ascii() || sel.starts_with('+') || sel.starts_with('^') || BAD_SELECTOR.iter().any(|b| sel.contains(b)) || sel.contains('\\') {
+        return;
+    }
+    if dom.is_empty() {
+        out.css_generic.push(sel.to_string());
+        return;
+    }
+    let Some((inc, exc)) = domains(dom) else { return };
+    let mut trigger = serde_json::Map::new();
+    trigger.insert("url-filter".into(), json!(".*"));
+    if !inc.is_empty() { trigger.insert("if-domain".into(), json!(inc)); }
+    if !exc.is_empty() { trigger.insert("unless-domain".into(), json!(exc)); }
+    out.css_specific.push(json!({"trigger": Value::Object(trigger), "action": {"type": "css-display-none", "selector": sel}}));
+}
+
+/// Build the rule sets, each kept under WebKit's per-list limit.
+fn build_lists(allow: &[String]) -> Vec<(String, Vec<Value>)> {
+    let mut ep = Converted { net: vec![], net_exc: vec![], css_generic: vec![], css_specific: vec![], css_exc: vec![] };
+    convert(include_str!("../assets/easyprivacy.txt"), &mut ep);
+    convert(include_str!("../assets/hush_extra.txt"), &mut ep);
+    let mut el = Converted { net: vec![], net_exc: vec![], css_generic: vec![], css_specific: vec![], css_exc: vec![] };
+    convert(include_str!("../assets/easylist.txt"), &mut el);
+    convert(include_str!("../assets/peterlowe.txt"), &mut el);
+
+    let allow_rules: Vec<Value> = allow
+        .iter()
+        .map(|h| json!({"trigger": {"url-filter": ".*", "if-domain": [format!("*{h}")]}, "action": {"type": "ignore-previous-rules"}}))
+        .collect();
+
+    let mut css: Vec<Value> = vec![];
+    for chunk in el.css_generic.chunks(500) {
+        css.push(json!({"trigger": {"url-filter": ".*"}, "action": {"type": "css-display-none", "selector": chunk.join(", ")}}));
+    }
+    css.extend(el.css_specific);
+    css.extend(el.css_exc);
+    css.extend(allow_rules.iter().cloned());
+
+    let mut seen = HashSet::new();
+    el.net.retain(|r| seen.insert(r.to_string()));
+    ep.net.retain(|r| seen.insert(r.to_string()));
+    let mut a = el.net;
+    a.extend(el.net_exc);
+    a.extend(allow_rules.iter().cloned());
+    let mut b = ep.net;
+    b.extend(ep.net_exc);
+    b.extend(ep.css_specific);
+    b.extend(allow_rules);
+    vec![("ads".into(), a), ("privacy".into(), b), ("cosmetic".into(), css)]
+}
+
+fn hash_state(allow: &[String]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in format!("{LIST_VERSION}|{}", allow.join(",")).bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn meta_path() -> std::path::PathBuf {
+    store::profile_dir().join("blocker.json")
+}
+
+// ---------------- WebKit glue ----------------
+
+fn rule_store() -> Retained<WKContentRuleListStore> {
+    unsafe { WKContentRuleListStore::defaultStore(MainThreadMarker::new().unwrap()) }.expect("content rule store")
+}
+
+fn apply(ucc: &WKUserContentController, lists: Vec<Retained<WKContentRuleList>>) {
+    unsafe {
+        ucc.removeAllContentRuleLists();
+        for l in &lists {
+            ucc.addContentRuleList(l);
+        }
+    }
+    ACTIVE.with(|a| *a.borrow_mut() = lists);
+}
+
+/// Attach the blocker to `ucc`, compiling the lists only when they changed.
+pub fn install(ucc: &WKUserContentController) {
+    let allow = store::settings().blocker_allowlist;
+    let hash = hash_state(&allow);
+    let meta: Option<Value> = std::fs::read(meta_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let ids: Vec<String> = meta
+        .as_ref()
+        .filter(|m| m["hash"] == hash)
+        .and_then(|m| m["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()))
+        .unwrap_or_default();
+    let ucc = ucc.retain();
+    if ids.is_empty() {
+        compile_all(ucc, allow, hash);
+        return;
+    }
+    // Look up the cached compiled lists.
+    let found: Rc<RefCell<Vec<Option<Retained<WKContentRuleList>>>>> = Rc::new(RefCell::new(vec![]));
+    let total = ids.len();
+    for id in ids {
+        let found = found.clone();
+        let ucc = ucc.clone();
+        let allow = allow.clone();
+        let hash = hash.clone();
+        let block = RcBlock::new(move |list: *mut WKContentRuleList, _e: *mut NSError| {
+            let l = unsafe { list.as_ref() }.map(|l| l.retain());
+            found.borrow_mut().push(l);
+            if found.borrow().len() == total {
+                let all: Vec<_> = found.borrow_mut().drain(..).collect();
+                if all.iter().all(|l| l.is_some()) {
+                    apply(&ucc, all.into_iter().flatten().collect());
+                } else {
+                    compile_all(ucc.clone(), allow.clone(), hash.clone());
+                }
+            }
+        });
+        unsafe { rule_store().lookUpContentRuleListForIdentifier_completionHandler(Some(&NSString::from_str(&id)), Some(&block)) };
+    }
+}
+
+struct Job {
+    ucc: Retained<WKUserContentController>,
+    hash: String,
+    pending: usize,
+    lists: Vec<(String, Retained<WKContentRuleList>)>,
+}
+
+fn compile_all(ucc: Retained<WKUserContentController>, allow: Vec<String>, hash: String) {
+    if COMPILING.with(|c| std::mem::replace(&mut *c.borrow_mut(), true)) {
+        // A compile is running; it will be followed by another install() when needed.
+        let ucc2 = ucc.clone();
+        let again = RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| install(&ucc2));
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(2.0, false, &again) };
+        return;
+    }
+    let sets = build_lists(&allow);
+    let job = Rc::new(RefCell::new(Job { ucc, hash: hash.clone(), pending: 0, lists: vec![] }));
+    for (name, rules) in sets {
+        let id = format!("hush-{name}-{hash}");
+        compile(job.clone(), id, rules, true);
+    }
+}
+
+fn compile(job: Rc<RefCell<Job>>, id: String, rules: Vec<Value>, may_split: bool) {
+    if rules.is_empty() {
+        return;
+    }
+    job.borrow_mut().pending += 1;
+    let json = serde_json::to_string(&rules).unwrap_or_else(|_| "[]".into());
+    let job2 = job.clone();
+    let id2 = id.clone();
+    let rules = RefCell::new(Some(rules));
+    let block = RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
+        match unsafe { list.as_ref() } {
+            Some(l) => job2.borrow_mut().lists.push((id2.clone(), l.retain())),
+            None => {
+                let msg = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string()).unwrap_or_default();
+                eprintln!("hush: blocker list {id2} failed: {msg}");
+                if may_split {
+                    if let Some(r) = rules.borrow_mut().take() {
+                        for (i, chunk) in r.chunks(CHUNK).enumerate() {
+                            compile(job2.clone(), format!("{id2}-{i}"), chunk.to_vec(), false);
+                        }
+                    }
+                }
+            }
+        }
+        let done = {
+            let mut j = job2.borrow_mut();
+            j.pending -= 1;
+            j.pending == 0
+        };
+        if done {
+            finish(&job2);
+        }
+    });
+    unsafe {
+        rule_store().compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+            Some(&NSString::from_str(&id)), Some(&NSString::from_str(&json)), Some(&block));
+    }
+}
+
+fn finish(job: &Rc<RefCell<Job>>) {
+    let j = job.borrow();
+    let ids: Vec<&str> = j.lists.iter().map(|(id, _)| id.as_str()).collect();
+    std::fs::write(meta_path(), serde_json::to_vec(&json!({"hash": j.hash, "ids": ids})).unwrap_or_default()).ok();
+    apply(&j.ucc, j.lists.iter().map(|(_, l)| l.clone()).collect());
+    COMPILING.with(|c| *c.borrow_mut() = false);
+    // Remove stale compiled lists from older versions/allowlists.
+    let keep: HashSet<String> = j.lists.iter().map(|(id, _)| id.clone()).collect();
+    let block = RcBlock::new(move |ids: *mut objc2_foundation::NSArray<NSString>| {
+        let Some(ids) = (unsafe { ids.as_ref() }) else { return };
+        for id in ids.iter() {
+            if !keep.contains(&id.to_string()) {
+                let noop = RcBlock::new(|_e: *mut NSError| {});
+                unsafe { rule_store().removeContentRuleListForIdentifier_completionHandler(Some(&id), Some(&noop)) };
+            }
+        }
+    });
+    unsafe { rule_store().getAvailableContentRuleListIdentifiers(Some(&block)) };
+    // Reload the front tab so the new rules apply.
+    if let Some(w) = crate::app::front_window() {
+        if let Some(wv) = w.active_webview() {
+            if !w.active_tab().map(|t| t.is_newtab()).unwrap_or(true) {
+                unsafe { wv.reload() };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regex() {
+        assert_eq!(pattern_to_regex("||ads.example.com^").unwrap(), "^[^:]+://+([^:/]+\\.)?ads\\.example\\.com[:/]");
+        assert_eq!(pattern_to_regex("||x.com/ads/*.js").unwrap(), "^[^:]+://+([^:/]+\\.)?x\\.com/ads/.*\\.js");
+        assert_eq!(pattern_to_regex("/banner/ad.").unwrap(), "/banner/ad\\.");
+        assert!(pattern_to_regex("ad").is_none());
+        assert!(pattern_to_regex("||a.com^$x{1}").is_none());
+    }
+
+    #[test]
+    fn counts() {
+        let lists = build_lists(&[]);
+        for (n, r) in &lists {
+            eprintln!("{n}: {} rules", r.len());
+            assert!(r.len() < 150_000);
+        }
+    }
+}
