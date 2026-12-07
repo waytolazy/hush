@@ -97,7 +97,7 @@ define_class!(
         fn did_finish(&self, _n: &NSNotification) {
             let mtm = self.mtm();
             init_shared(mtm);
-            crate::privacy::install(&user_content());
+            if std::env::var("HUSH_NO_BLOCK").is_err() { crate::privacy::install(&user_content()); }
             crate::ext::init(mtm);
             if !store::settings().imported_helium {
                 crate::import::run_first_time(mtm);

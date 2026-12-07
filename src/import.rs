@@ -114,10 +114,10 @@ pub fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Off by default: Grammarly (pegs a CPU core), Claude (background won't start), Chrome Remote Desktop
 /// (needs native messaging), Bitwarden and Phantom (popups don't render in WebKit, but they still inject
-/// scripts into every page).
+/// scripts into every page), Dark Mode Google Docs (runs a dark-mode engine on every page).
 pub const KNOWN_BAD: &[&str] = &[
     "kbfnbcaeplbcioakkpcpgfkobkghlhen", "fcoeoabgfenejglbffodgkkbkcdhcgfn", "inomeogfingihgjfjlpeplalcfajhgai",
-    "nngceckbapebfimnlniiiahkandclblb", "bfnaelmomeimhlpmgjnjophhpkkoljpa",
+    "nngceckbapebfimnlniiiahkandclblb", "bfnaelmomeimhlpmgjnjophhpkkoljpa", "iabnclnclchijjckhdljmocghgmgnnii",
 ];
 
 pub fn import_extensions(profile: &Path) -> Vec<String> {
