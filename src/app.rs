@@ -7,7 +7,7 @@ use std::ptr;
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly, Message};
+use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSScreen, NSWorkspace,

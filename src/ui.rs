@@ -2,9 +2,9 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, AnyThread, MainThreadOnly};
+use objc2::{define_class, msg_send, MainThreadOnly};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
+    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeightRegular,
     NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSLineBreakMode,
     NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStringDrawing, NSView,
 };
@@ -29,7 +29,6 @@ pub mod c {
     pub const TEXT_DIM: u32 = 0x9a9a9a;
     pub const ICON: u32 = 0xc8c8c8;
     pub const ICON_OFF: u32 = 0x4a4a4a;
-    pub const HOVER: u32 = 0x1c1c1c;
     pub const FIELD: u32 = 0x121212;
     pub const BORDER: u32 = 0x262626;
     pub const ACCENT: u32 = 0x5b7cfa;
@@ -38,10 +37,6 @@ pub mod c {
 
 pub fn font(size: f64) -> Retained<NSFont> {
     unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightRegular) }
-}
-
-pub fn font_medium(size: f64) -> Retained<NSFont> {
-    unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightMedium) }
 }
 
 /// SF Symbol rendered in a fixed color.
@@ -155,6 +150,3 @@ pub fn set_layer_bg(v: &NSView, color: u32, radius: f64, border: Option<(u32, f6
 pub fn ns(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
 }
-
-#[allow(dead_code)]
-pub fn alloc_any<T: AnyThread>() {}

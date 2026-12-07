@@ -91,6 +91,7 @@ const COMPAT_JS: &str = include_str!("../assets/ext-compat.js");
 const DEV_LOG_JS: &str = r#"(() => { const send = (k, m) => { try { fetch('http://127.0.0.1:8765/' + k + '?' + encodeURIComponent(String(m).slice(0, 1500))); } catch (e) {} };
 globalThis.addEventListener('error', (e) => send('error', (e.message || e) + ' @ ' + e.filename + ':' + e.lineno));
 globalThis.addEventListener('unhandledrejection', (e) => send('rejection', (e.reason && (e.reason.stack || e.reason.message)) || e.reason));
+globalThis.__hushDev = (m) => send('dbg', m);
 send('start', ((globalThis.chrome && chrome.runtime && chrome.runtime.id) || 'unknown') + ' ' + (globalThis.location && location.pathname)); })();
 "#;
 

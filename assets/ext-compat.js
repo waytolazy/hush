@@ -5,6 +5,7 @@
   const g = globalThis;
   const native = g.browser || g.chrome;
   if (!native || native.__hush) return;
+  try { if (g.__hushDev) g.__hushDev("shim sidePanel-native=" + (native.sidePanel != null) + " action=" + (native.action != null)); } catch (e) {}
   const ok = (v) => (...a) => {
     const cb = a.find((x) => typeof x === "function");
     if (cb) { try { cb(v); } catch (e) {} }
@@ -28,6 +29,7 @@
     // No side panels in WebKit: show the panel page as the toolbar popup instead.
     sidePanel: () => ({
       setPanelBehavior: (b) => {
+        dbg("setPanelBehavior " + JSON.stringify(b) + " path=" + panel.path);
         panel.onClick = !!(b && b.openPanelOnActionClick);
         if (panel.onClick && panel.path && has(native, "action")) { try { native.action.setPopup({ popup: panel.path }); } catch (e) {} }
         return Promise.resolve();
@@ -55,6 +57,7 @@
     gcm: () => ({ register: no("gcm"), unregister: ok(), send: no("gcm"), onMessage: ev(), onMessagesDeleted: ev(), onSendError: ev() }),
     instanceID: () => ({ getID: ok(""), getToken: no("instanceID"), deleteToken: ok(), deleteID: ok(), onTokenRefresh: ev() }),
   };
+  const dbg = (m) => { try { if (g.__hushDev) g.__hushDev(m); } catch (e) {} };
   const panel = { path: null, onClick: false };
   try { const m = native.runtime.getManifest(); panel.path = m.side_panel && m.side_panel.default_path; } catch (e) {}
   const extra = {};
@@ -86,7 +89,7 @@
     const a = native.action;
     const add = {
       // Keep the panel-as-popup when the extension clears its popup expecting a side panel.
-      setPopup: (d, cb) => (panel.onClick && d && !d.popup && panel.path ? a.setPopup(Object.assign({}, d, { popup: panel.path }), cb) : a.setPopup(d, cb)),
+      setPopup: (d, cb) => (dbg("setPopup " + JSON.stringify(d)), d && !d.popup && panel.path ? a.setPopup(Object.assign({}, d, { popup: panel.path }), cb) : a.setPopup(d, cb)),
     };
     if (!has(a, "openPopup")) add.openPopup = ok();
     extra.action = wrap(a, add);

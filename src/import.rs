@@ -112,6 +112,9 @@ pub fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Grammarly (pegs a CPU core), Claude (background won't start), Chrome Remote Desktop (needs native messaging).
+const KNOWN_BAD: &[&str] = &["kbfnbcaeplbcioakkpcpgfkobkghlhen", "fcoeoabgfenejglbffodgkkbkcdhcgfn", "inomeogfingihgjfjlpeplalcfajhgai"];
+
 pub fn import_extensions(profile: &Path) -> Vec<String> {
     let mut names = vec![];
     let Ok(rd) = std::fs::read_dir(profile.join("Extensions")) else { return names };
@@ -128,8 +131,15 @@ pub fn import_extensions(profile: &Path) -> Vec<String> {
         }
         if copy_dir(&ver.path(), &dst).is_ok() {
             std::fs::remove_dir_all(dst.join("_metadata")).ok();
-            names.push(crate::ext::manifest_name(&dst).unwrap_or(id.clone()));
-            crate::ext::load(&dst, &id);
+            let name = crate::ext::manifest_name(&dst).unwrap_or(id.clone());
+            if KNOWN_BAD.contains(&id.as_str()) {
+                // Imported but off: these burn CPU or can't run in WebKit.
+                store::update_settings(|s| if !s.disabled_extensions.contains(&id) { s.disabled_extensions.push(id.clone()) });
+                names.push(format!("{name} (off)"));
+            } else {
+                names.push(name);
+                crate::ext::load(&dst, &id);
+            }
         }
     }
     names

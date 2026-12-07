@@ -164,14 +164,6 @@ pub fn set_shortcuts(v: &[Shortcut]) {
     save("shortcuts.json", &v);
 }
 
-pub fn session() -> Session {
-    load("session.json")
-}
-
-pub fn set_session(s: &Session) {
-    save("session.json", s);
-}
-
 fn with_history<R>(f: impl FnOnce(&Connection) -> R) -> Option<R> {
     HISTORY.with(|h| {
         let mut h = h.borrow_mut();
