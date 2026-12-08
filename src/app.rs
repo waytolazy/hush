@@ -25,7 +25,18 @@ use objc2_web_kit::{
 use crate::store;
 use crate::window::HushWindow;
 
-pub const SAFARI_UA_SUFFIX: &str = "Version/26.0 Safari/605.1.15";
+/// User agent suffix identical to the installed Safari's, so Hush blends in with Safari users.
+pub fn safari_ua_suffix() -> String {
+    thread_local! { static UA: OnceCell<String> = const { OnceCell::new() }; }
+    UA.with(|u| u.get_or_init(|| {
+        let version = objc2_foundation::NSBundle::bundleWithPath(ns_string!("/Applications/Safari.app"))
+            .and_then(|b| b.objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString")))
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "26.0".into());
+        format!("Version/{version} Safari/605.1.15")
+    }).clone())
+}
 const IDLE_DISCARD_SECS: f64 = 20.0 * 60.0;
 
 pub struct Download {
@@ -435,7 +446,7 @@ pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
                 if let Some(c) = crate::ext::controller() { cfg.setWebExtensionController(Some(&c)); }
             }
             cfg.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*sh.scheme)), ns_string!("hush"));
-            cfg.setApplicationNameForUserAgent(Some(&NSString::from_str(SAFARI_UA_SUFFIX)));
+            cfg.setApplicationNameForUserAgent(Some(&NSString::from_str(&safari_ua_suffix())));
             let prefs = cfg.preferences();
             prefs.setJavaScriptCanOpenWindowsAutomatically(false);
             prefs.setFraudulentWebsiteWarningEnabled(true);

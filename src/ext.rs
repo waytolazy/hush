@@ -68,7 +68,7 @@ pub fn init(mtm: MainThreadMarker) {
         cfg.setDefaultWebsiteDataStore(Some(&crate::app::data_store()));
         // Same Safari user agent as tabs, so extensions detect a Safari/WebKit host.
         let wvc = cfg.webViewConfiguration();
-        wvc.setApplicationNameForUserAgent(Some(&NSString::from_str(&std::env::var("HUSH_EXT_UA").unwrap_or_else(|_| crate::app::SAFARI_UA_SUFFIX.into()))));
+        wvc.setApplicationNameForUserAgent(Some(&NSString::from_str(&std::env::var("HUSH_EXT_UA").unwrap_or_else(|_| crate::app::safari_ua_suffix()))));
         cfg.setWebViewConfiguration(Some(&wvc));
         let ctrl = WKWebExtensionController::initWithConfiguration(WKWebExtensionController::alloc(mtm), &cfg);
         let del: Retained<ExtDelegate> = msg_send![ExtDelegate::alloc(mtm), init];
