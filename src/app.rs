@@ -370,6 +370,15 @@ fn init_shared(mtm: MainThreadMarker) {
             false,
         );
         ucc.addUserScript(&gpc);
+        // Passkeys need an Apple-granted entitlement Hush doesn't have, so WebKit rejects them.
+        // Hide WebAuthn so sites offer their password / 2FA sign-in instead of a broken prompt.
+        let no_passkeys = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            ns_string!("try{for(const k of ['PublicKeyCredential','AuthenticatorAttestationResponse','AuthenticatorAssertionResponse']){Object.defineProperty(window,k,{value:undefined,configurable:true,writable:true})}}catch(e){}"),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+        );
+        if std::env::var("HUSH_PASSKEYS").is_err() { ucc.addUserScript(&no_passkeys); }
     }
     let id = store::settings().data_store_id.unwrap_or_else(|| {
         let id = NSUUID::new().UUIDString().to_string();
