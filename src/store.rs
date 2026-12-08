@@ -120,6 +120,9 @@ pub struct Settings {
     /// HTTPS-Only: when a site has no working HTTPS, show a warning instead of silently using http.
     #[serde(default = "yes")]
     pub https_only: bool,
+    /// Block Google ad/analytics hosts everywhere, overriding the lists' site exceptions.
+    #[serde(default = "yes")]
+    pub block_google_ads: bool,
 }
 
 fn yes() -> bool {
@@ -157,6 +160,7 @@ pub fn settings() -> Settings {
         if std::fs::metadata(profile_dir().join("settings.json")).is_err() {
             s.show_bookmarks_bar = true;
             s.https_only = true;
+            s.block_google_ads = true;
         }
         s
     }).clone())

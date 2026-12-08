@@ -392,6 +392,24 @@ fn convert_cosmetic(dom: &str, sel: &str, out: &mut Converted) {
     out.css_specific.push(json!({"trigger": Value::Object(trigger), "action": {"type": "css-display-none", "selector": sel}}));
 }
 
+/// Google ad and analytics hosts, blocked on every site (including Google's own) when
+/// `block_google_ads` is on. Separate list, so EasyList's per-site exceptions can't re-allow them.
+const GOOGLE_ADS: &[&str] = &[
+    "doubleclick.net", "googleadservices.com", "googlesyndication.com", "google-analytics.com",
+    "googletagmanager.com", "googletagservices.com", "app-measurement.com", "adservice.google.com",
+    "analytics.google.com", "adtrafficquality.google", "googleads.g.doubleclick.net",
+];
+const GOOGLE_AD_PATHS: &[&str] = &["google.com/pagead/", "google.com/ads/", "youtube.com/pagead/", "youtube.com/api/stats/ads"];
+
+fn google_rules() -> Vec<Value> {
+    let hosts = GOOGLE_ADS.iter().map(|h| format!("^[^:]+://+([^:/]+\\.)?{}[:/]", esc_host(h)));
+    let paths = GOOGLE_AD_PATHS.iter().map(|p| {
+        let (host, path) = p.split_once('/').unwrap();
+        format!("^[^:]+://+([^:/]+\\.)?{}/{}", esc_host(host), path.replace('.', "\\."))
+    });
+    hosts.chain(paths).map(|re| json!({"trigger": {"url-filter": re}, "action": {"type": "block"}})).collect()
+}
+
 /// Build the rule sets, each kept under WebKit's per-list limit.
 fn build_lists(allow: &[String]) -> Vec<(String, Vec<Value>)> {
     let mut ep = Converted { net: vec![], net_exc: vec![], css_generic: vec![], css_specific: vec![], css_exc: vec![] };
@@ -427,13 +445,19 @@ fn build_lists(allow: &[String]) -> Vec<(String, Vec<Value>)> {
     let mut b = ep.net;
     b.extend(ep.net_exc);
     b.extend(ep.css_specific);
-    b.extend(allow_rules);
-    vec![("ads".into(), a), ("privacy".into(), b), ("cosmetic".into(), css)]
+    b.extend(allow_rules.iter().cloned());
+    let mut lists = vec![("ads".into(), a), ("privacy".into(), b), ("cosmetic".into(), css)];
+    if store::settings().block_google_ads {
+        let mut g = google_rules();
+        g.extend(allow_rules);
+        lists.push(("google".into(), g));
+    }
+    lists
 }
 
 fn hash_state(allow: &[String]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in format!("{LIST_VERSION}|{}", allow.join(",")).bytes() {
+    for b in format!("{LIST_VERSION}|{}|g{}", allow.join(","), store::settings().block_google_ads).bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -600,6 +624,20 @@ mod tests {
         assert_eq!(pattern_to_regex("/banner/ad.").unwrap(), "/banner/ad\\.");
         assert!(pattern_to_regex("ad").is_none());
         assert!(pattern_to_regex("||a.com^$x{1}").is_none());
+    }
+
+    #[test]
+    fn google_list() {
+        let rules = google_rules();
+        let res: Vec<regex_lite::Regex> = rules.iter().map(|r| regex_lite::Regex::new(r["trigger"]["url-filter"].as_str().unwrap()).unwrap()).collect();
+        let hit = |u: &str| res.iter().any(|r| r.is_match(u));
+        assert!(hit("https://www.google-analytics.com/g/collect"));
+        assert!(hit("https://stats.g.doubleclick.net/x"));
+        assert!(hit("https://www.google.com/pagead/1p-user-list/1"));
+        assert!(hit("https://www.youtube.com/api/stats/ads?x=1"));
+        assert!(!hit("https://www.google.com/search?q=pagead"));
+        assert!(!hit("https://www.gstatic.com/logo.png"));
+        assert!(!hit("https://notdoubleclick.net.example.com/"));
     }
 
     #[test]
