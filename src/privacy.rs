@@ -63,6 +63,18 @@ pub fn harden(prefs: &WKPreferences) {
         if responds(p, sel!(_setICECandidateFilteringEnabled:)) {
             let _: () = msg_send![p, _setICECandidateFilteringEnabled: true];
         }
+        // No speculative DNS lookups or connections to hosts you haven't visited.
+        if responds(p, sel!(_setDNSPrefetchingEnabled:)) {
+            let _: () = msg_send![p, _setDNSPrefetchingEnabled: false];
+        }
+        for f in ["LinkDNSPrefetchEnabled", "LinkPreconnect", "LinkPreconnectEarlyHintsEnabled", "LinkPrefetchEnabled", "SpeculationRulesPrefetchEnabled"] {
+            set_feature(prefs, f, false);
+        }
+        if std::env::var("HUSH_DEV_SCRIPT").is_ok() && responds(p, sel!(_dnsPrefetchingEnabled)) {
+            let dns: bool = msg_send![p, _dnsPrefetchingEnabled];
+            let rtc: bool = msg_send![p, _peerConnectionEnabled];
+            eprintln!("hush: prefs dnsPrefetch={dns} peerConnection={rtc}");
+        }
     }
 }
 
