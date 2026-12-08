@@ -42,7 +42,7 @@ button.b.p{background:#e8e8e8;color:#000;border-color:#e8e8e8}
 let S = __SHORTCUTS__;
 const $ = id => document.getElementById(id);
 let editing = -1;
-function post(){ window.webkit.messageHandlers.hush.postMessage({cmd:"shortcuts", data:JSON.stringify(S)}); }
+function post(){ document.dispatchEvent(new CustomEvent("hush-msg",{detail:JSON.stringify({cmd:"shortcuts", data:JSON.stringify(S)})})); }
 function host(u){ try{ return new URL(u).hostname.replace(/^www\./,""); }catch(e){ return u; } }
 function render(){
   const g = $("grid"); g.textContent = "";

@@ -355,6 +355,14 @@ fn dev_script() {
                     Some(("options", id)) => crate::ext::open_options(id),
                     Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
                     Some(("sitedata", _)) => crate::privacy::print_site_data(),
+                    Some(("js", code)) => if let Some(wv) = w.active_webview() {
+                        let print = RcBlock::new(|r: *mut AnyObject, e: *mut NSError| {
+                            let r = unsafe { r.as_ref() }.map(|o| o.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_else(|| format!("{o:?}")));
+                            let e = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
+                            eprintln!("hush: js result={r:?} err={e:?}");
+                        });
+                        unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(code), Some(&print)) }
+                    },
                     Some(("quit", _)) => NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).terminate(None),
                     _ => {}
                 }
@@ -386,7 +394,18 @@ fn init_shared(mtm: MainThreadMarker) {
     let ucc = unsafe { WKUserContentController::new(mtm) };
     let msg = MessageHandler::new(mtm);
     unsafe {
-        ucc.addScriptMessageHandler_name(ProtocolObject::from_ref(&*msg), ns_string!("hush"));
+        // The browser<->hush:// bridge lives in a private content world, so web pages never see
+        // window.webkit (real Safari doesn't expose it; its presence identifies Hush).
+        let hush_world = WKContentWorld::worldWithName(ns_string!("hush"), mtm);
+        ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*msg), &hush_world, ns_string!("hush"));
+        let bridge = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            ns_string!("if(location.protocol==='hush:'){document.addEventListener('hush-msg',e=>{try{window.webkit.messageHandlers.hush.postMessage(JSON.parse(e.detail))}catch(x){}})}"),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            true,
+            &hush_world,
+        );
+        ucc.addUserScript(&bridge);
         // Global Privacy Control signal for every frame.
         let gpc = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
             WKUserScript::alloc(mtm),
@@ -530,6 +549,7 @@ define_class!(
                 // Only our own hush:// pages may talk to the browser.
                 let frame = msg.frameInfo();
                 let scheme = frame.request().URL().and_then(|u| u.scheme()).map(|s| s.to_string()).unwrap_or_default();
+                if std::env::var("HUSH_DEV_SCRIPT").is_ok() { eprintln!("hush: message from scheme={scheme} main={} body={:?}", frame.isMainFrame(), msg.body()); }
                 if scheme != "hush" || !frame.isMainFrame() { return; }
                 let body = msg.body();
                 let Some(dict) = body.downcast_ref::<objc2_foundation::NSDictionary>() else { return };

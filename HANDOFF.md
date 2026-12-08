@@ -7,7 +7,7 @@ A native Rust (objc2) macOS browser using WebKit. Black (OLED) UI copied from th
 - Dev profile: `HUSH_PROFILE=devtest ./target/Hush.app/Contents/MacOS/hush`. The real profile lives at `~/Library/Application Support/Hush/root`.
 - Dev hooks (only active when these env vars are set):
   - `HUSH_DEV_SCRIPT="popup:<ext-id>;open:<url>"` runs after 12s.
-  - `HUSH_DEV_SCRIPT2` takes the same steps and runs after 22s. Steps: `open:<url>`, `popup:<ext-id>`, `options:<ext-id>`, `popupstate:<ext-id>`, `sitedata:` (print sites with stored data), `quit:`.
+  - `HUSH_DEV_SCRIPT2` takes the same steps and runs after 22s. Steps: `open:<url>`, `popup:<ext-id>`, `options:<ext-id>`, `popupstate:<ext-id>`, `sitedata:` (print sites with stored data), `js:<code>` (run in the active tab), `quit:`.
   - `HUSH_EXT_UA` overrides the extension user agent.
   - With `HUSH_DEV_SCRIPT` set, the extension shim sends errors to `http://127.0.0.1:8765` (log server: `/tmp/extlog/server.py`).
 - Screenshot the Hush window: `/tmp/hshot <name>` writes `target/<name>.png`. Uses `/tmp/winid`, a Swift helper that finds the window ID.
