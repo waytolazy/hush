@@ -14,11 +14,36 @@ A native Rust (objc2) macOS browser using WebKit. Black (OLED) UI copied from th
 
 ## Done and verified
 - UI matching the reference: tab strip, URL bar, bookmarks bar, new tab page with "Add shortcut", find bar, downloads, menus and shortcuts.
-- Navigation strips tracking parameters, upgrades to HTTPS with an http fallback, and sends the Global Privacy Control signal.
+- Navigation strips tracking parameters, upgrades to HTTPS (HTTPS-Only warning, or silent http fallback when that's off), and sends the Global Privacy Control signal.
 - Blocker: EasyList, EasyPrivacy, Peter Lowe and `assets/hush_extra.txt`, converted to WKContentRuleLists (`src/privacy.rs`). Scores 98% on adblock.turtlecute.org. The shield icon toggles a per-site allowlist.
 - Session restore. Idle background tabs are dropped from memory after 20 minutes.
 - Private windows.
 - Extension host (`src/ext.rs`) plus `assets/ext-compat.js`. The shim stubs Chrome-only APIs through a Proxy and rewrites the background into `hush-bg.js`.
+
+## Privacy hardening (branch `privacy-hardening`)
+Each item, with what it protects against:
+- **WebRTC off by default** (`allow_webrtc`, Privacy menu → Allow WebRTC). Sites can't use WebRTC/STUN to learn your IP. Local-IP filtering (`_setICECandidateFilteringEnabled`) is always on. Video calls need the toggle (and new tabs).
+- **No DNS prefetch / preconnect / prefetch / speculation rules.** Hush doesn't look up or connect to hosts you haven't visited. DNS goes through the system resolver only (no in-browser resolver).
+- **Third-party cookies fully blocked**, and WebKit tracking prevention (ITP) forced on, for every data store, including private windows. Embedded trackers can't follow you between sites. Private windows use a fresh non-persistent store per tab.
+- **Clear Site Data on Quit** (off by default) plus a per-site keep-list (Privacy menu → Keep Data for <site>). Sites not on the list forget you every time Hush quits. Only real domains are cleared; `localhost` and extension storage are left alone. The quit waits at most 5s.
+- **Referrer floor** (`assets/referrer-floor.js`, isolated world). Pages that ask for `unsafe-url` / `no-referrer-when-downgrade` get `strict-origin-when-cross-origin`, so other sites see at most your origin, never the full URL. WebKit's default is already that. Limitation: an HTTP `Referrer-Policy: unsafe-url` header is not overridden.
+- **User agent = the installed Safari's exact UA** (read from Safari.app at launch). Hush blends in with Safari users instead of being a rare version.
+- **No `window.webkit` on web pages.** The hush:// bridge lives in a private content world and only listens on hush:// pages. Sites can't tell Hush from Safari that way. Known remaining differences from Safari: `PublicKeyCredential` is hidden (passkeys need an entitlement) and `navigator.globalPrivacyControl` is true (GPC, by choice).
+- **HTTPS-Only mode** (default on). If a site has no working HTTPS (failed upgrade, redirect back to http, or a non-default port), Hush shows a warning page; "Continue to HTTP site" only works for the URL that page warned about. Local hosts are exempt. Info.plist now has `NSAllowsArbitraryLoadsInWebContent` (without it ATS blocked every http page, so the old fallback never worked).
+- **Block Google Ads & Analytics Everywhere** (default on). A separate content-rule list for doubleclick, googlesyndication, google-analytics, googletagmanager, etc., applied on every site, including ones where EasyList has exceptions. The per-site shield still turns it off for a broken site.
+- Kept: EasyList/EasyPrivacy blocker, tracking-param stripping, GPC.
+
+## Privacy test checklist (run before reporting privacy work done)
+Run with a dev profile: `HUSH_PROFILE=devtest HUSH_DEV_SCRIPT="open:<url>" target/Hush.app/Contents/MacOS/hush`; read results with `agent-desktop snapshot`.
+1. https://browserleaks.com/webrtc → RTCPeerConnection **False**, "WebRTC Leak Test: No Leak", no local/public IP.
+2. https://www.dnsleaktest.com → Standard test. Servers should be your DoH/VPN provider, not your ISP. (Hush uses system DNS: this tests the Mac/Tailscale DNS setup.)
+3. https://coveryourtracks.eff.org → "strong protection", tracking ads + invisible trackers blocked, fingerprint randomized; UA identical to Safari's.
+4. Local probe (`/tmp/probe/server.py` on 127.0.0.1:8899): `window.webkit` undefined; cross-site Referer is origin-only, including from an `unsafe-url` page; no third-party cookies in a localhost iframe; no TCP connect from `<link rel=preconnect>`.
+5. HTTPS-Only: http://http.badssl.com → warning; Continue → loads; reload on the warning stays on the warning; a forged `hush://allow-http?u=…` from another page is ignored; http://example.com → https.
+6. Google list: on https://www.samsclub.com (EasyList exception), `securepubads.g.doubleclick.net` loads with the toggle off and is blocked with it on; Google search still works.
+7. Clear on quit: keep `wikipedia.org`, visit it plus another site, quit, relaunch with `sitedata:` → only kept sites (and localhost) remain.
+
+Last run (2026-12-07, macOS 26.6.2): 1 pass. 2 **fails outside Hush**: AT&T resolvers (Tailscale has no DoH resolvers configured, and the Mac isn't using an exit node). 3 pass: 18.3 bits, mostly the new Safari UA being rare in EFF's data. 4–7 pass.
 
 ## Extension status (Helium "Brady Main" profile)
 - Dark Mode Google Docs: works, popup OK.
