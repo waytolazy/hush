@@ -78,6 +78,21 @@ pub fn harden(prefs: &WKPreferences) {
     }
 }
 
+/// Block all third-party cookies (not only for sites you never interacted with) and keep
+/// WebKit's tracking prevention on, so embedded trackers can't follow you across sites.
+pub fn harden_store(store: &objc2_web_kit::WKWebsiteDataStore) {
+    unsafe {
+        let s: &AnyObject = store.as_ref();
+        if responds(s, sel!(_setResourceLoadStatisticsEnabled:)) {
+            let _: () = msg_send![s, _setResourceLoadStatisticsEnabled: true];
+        }
+        if responds(s, sel!(_setThirdPartyCookieBlockingMode:onlyOnSitesWithoutUserInteraction:completionHandler:)) {
+            let done = block2::RcBlock::new(|| {});
+            let _: () = msg_send![s, _setThirdPartyCookieBlockingMode: true, onlyOnSitesWithoutUserInteraction: false, completionHandler: &*done];
+        }
+    }
+}
+
 // ---------------- HTTPS upgrade ----------------
 
 pub fn should_upgrade(url: &str) -> bool {

@@ -387,6 +387,7 @@ fn init_shared(mtm: MainThreadMarker) {
     });
     let uuid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&id)).unwrap_or_else(NSUUID::new);
     let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&uuid, mtm) };
+    crate::privacy::harden_store(&store);
     let scheme = SchemeHandler::new(mtm);
     let downloads = DownloadDelegate::new(mtm);
     SHARED.with(|s| {
@@ -403,7 +404,9 @@ pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
             let cfg = WKWebViewConfiguration::new(mtm);
             cfg.setUserContentController(&sh.ucc);
             if private {
-                cfg.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+                let ephemeral = WKWebsiteDataStore::nonPersistentDataStore(mtm);
+                crate::privacy::harden_store(&ephemeral);
+                cfg.setWebsiteDataStore(&ephemeral);
             } else {
                 cfg.setWebsiteDataStore(&sh.store);
                 if let Some(c) = crate::ext::controller() { cfg.setWebExtensionController(Some(&c)); }
