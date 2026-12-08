@@ -11,7 +11,9 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{msg_send, sel, ClassType, Message};
 use objc2_foundation::MainThreadMarker;
 use objc2_foundation::{NSArray, NSError, NSString};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKPreferences, WKUserContentController};
+use objc2_web_kit::{
+    WKContentRuleList, WKContentRuleListStore, WKPreferences, WKUserContentController, WKWebsiteDataRecord, WKWebsiteDataStore,
+};
 use serde_json::{json, Value};
 
 use crate::store;
@@ -70,7 +72,7 @@ pub fn harden(prefs: &WKPreferences) {
         for f in ["LinkDNSPrefetchEnabled", "LinkPreconnect", "LinkPreconnectEarlyHintsEnabled", "LinkPrefetchEnabled", "SpeculationRulesPrefetchEnabled"] {
             set_feature(prefs, f, false);
         }
-        if std::env::var("HUSH_DEV_SCRIPT").is_ok() && responds(p, sel!(_dnsPrefetchingEnabled)) {
+        if dev() && responds(p, sel!(_dnsPrefetchingEnabled)) {
             let dns: bool = msg_send![p, _dnsPrefetchingEnabled];
             let rtc: bool = msg_send![p, _peerConnectionEnabled];
             eprintln!("hush: prefs dnsPrefetch={dns} peerConnection={rtc}");
@@ -91,6 +93,66 @@ pub fn harden_store(store: &objc2_web_kit::WKWebsiteDataStore) {
             let _: () = msg_send![s, _setThirdPartyCookieBlockingMode: true, onlyOnSitesWithoutUserInteraction: false, completionHandler: &*done];
         }
     }
+}
+
+// ---------------- clear site data on quit ----------------
+
+/// Whether `domain` (a data record's site, e.g. "accounts.google.com" or "google.com") is kept.
+pub fn is_kept(domain: &str, keep: &[String]) -> bool {
+    let d = domain.trim_start_matches("www.").to_ascii_lowercase();
+    keep.iter().any(|k| d == *k || d.ends_with(&format!(".{k}")))
+}
+
+/// Delete cookies and storage for every website not on the keep-list, then call `done`.
+/// Only records that look like web sites (contain a dot) are touched.
+pub fn clear_unkept_site_data(done: impl Fn() + 'static) {
+    let keep = store::settings().keep_site_data;
+    let mtm = MainThreadMarker::new().unwrap();
+    let store = crate::app::data_store();
+    let store2 = store.clone();
+    let done = Rc::new(done);
+    let block = RcBlock::new(move |records: std::ptr::NonNull<NSArray<WKWebsiteDataRecord>>| {
+        let records = unsafe { records.as_ref() };
+        let doomed: Vec<Retained<WKWebsiteDataRecord>> = records
+            .iter()
+            .filter(|r| {
+                let name = unsafe { r.displayName() }.to_string();
+                name.contains('.') && !is_kept(&name, &keep)
+            })
+            .collect();
+        if dev() {
+            let names: Vec<String> = doomed.iter().map(|r| unsafe { r.displayName() }.to_string()).collect();
+            eprintln!("hush: clearing site data for {names:?}");
+        }
+        if doomed.is_empty() {
+            done();
+            return;
+        }
+        let done = done.clone();
+        let finished = RcBlock::new(move || done());
+        unsafe {
+            store2.removeDataOfTypes_forDataRecords_completionHandler(
+                &WKWebsiteDataStore::allWebsiteDataTypes(mtm),
+                &NSArray::from_retained_slice(&doomed),
+                &finished,
+            )
+        };
+    });
+    unsafe { store.fetchDataRecordsOfTypes_completionHandler(&WKWebsiteDataStore::allWebsiteDataTypes(mtm), &block) };
+}
+
+/// Dev: print which sites have stored data.
+pub fn print_site_data() {
+    let mtm = MainThreadMarker::new().unwrap();
+    let block = RcBlock::new(|records: std::ptr::NonNull<NSArray<WKWebsiteDataRecord>>| {
+        let names: Vec<String> = unsafe { records.as_ref() }.iter().map(|r| unsafe { r.displayName() }.to_string()).collect();
+        eprintln!("hush: site data {names:?}");
+    });
+    unsafe { crate::app::data_store().fetchDataRecordsOfTypes_completionHandler(&WKWebsiteDataStore::allWebsiteDataTypes(mtm), &block) };
+}
+
+fn dev() -> bool {
+    std::env::var("HUSH_DEV_SCRIPT").is_ok()
 }
 
 // ---------------- HTTPS upgrade ----------------
@@ -538,6 +600,16 @@ mod tests {
         assert_eq!(pattern_to_regex("/banner/ad.").unwrap(), "/banner/ad\\.");
         assert!(pattern_to_regex("ad").is_none());
         assert!(pattern_to_regex("||a.com^$x{1}").is_none());
+    }
+
+    #[test]
+    fn keep_list() {
+        let keep = vec!["google.com".to_string(), "github.com".to_string()];
+        assert!(is_kept("google.com", &keep));
+        assert!(is_kept("accounts.google.com", &keep));
+        assert!(is_kept("www.github.com", &keep));
+        assert!(!is_kept("notgoogle.com", &keep));
+        assert!(!is_kept("doubleclick.net", &keep));
     }
 
     #[test]

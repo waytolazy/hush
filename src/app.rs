@@ -9,7 +9,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSScreen, NSWorkspace,
 };
 use objc2_foundation::{
@@ -131,6 +131,26 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn quit_on_last(&self, _app: &NSApplication) -> bool { false }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, app: &NSApplication) -> NSApplicationTerminateReply {
+            save_session();
+            if !store::settings().clear_on_quit {
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+            // Clear non-kept site data, then quit. Never hang: give up after 5s.
+            let replied = std::rc::Rc::new(std::cell::Cell::new(false));
+            let reply = {
+                let app = app.retain();
+                let replied = replied.clone();
+                move || if !replied.replace(true) { app.replyToApplicationShouldTerminate(true) }
+            };
+            let reply2 = reply.clone();
+            crate::privacy::clear_unkept_site_data(reply);
+            let timeout = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| reply2());
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(5.0, false, &timeout) };
+            NSApplicationTerminateReply::TerminateLater
+        }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _n: &NSNotification) { save_session(); }
@@ -310,33 +330,27 @@ pub fn bookmarks_changed() {
     }
 }
 
-/// Dev-only: HUSH_DEV_SCRIPT="popup:<ext-id>;open:<url>" runs steps 5s after launch.
+/// Dev-only: HUSH_DEV_SCRIPT="popup:<ext-id>;open:<url>;sitedata:;quit:" runs after 12s,
+/// HUSH_DEV_SCRIPT2 (same steps) after 22s.
 fn dev_script() {
-    if let Ok(s2) = std::env::var("HUSH_DEV_SCRIPT2") {
-        let later = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
-            let Some(w) = front_window() else { return };
-            for step in s2.split(';') {
-                if let Some(id) = step.strip_prefix("popupstate:") {
-                    if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) }
+    for (var, secs) in [("HUSH_DEV_SCRIPT", 12.0), ("HUSH_DEV_SCRIPT2", 22.0)] {
+        let Ok(script) = std::env::var(var) else { continue };
+        let block = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+            for step in script.split(';') {
+                let Some(w) = front_window() else { return };
+                match step.split_once(':') {
+                    Some(("popup", id)) => if let Some(t) = w.active_tab() { crate::ext::perform_action(id, &t) },
+                    Some(("open", u)) => w.open_in_new_tab(u, true),
+                    Some(("options", id)) => crate::ext::open_options(id),
+                    Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
+                    Some(("sitedata", _)) => crate::privacy::print_site_data(),
+                    Some(("quit", _)) => NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).terminate(None),
+                    _ => {}
                 }
             }
         });
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(22.0, false, &later) };
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
     }
-    let Ok(script) = std::env::var("HUSH_DEV_SCRIPT") else { return };
-    let block = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
-        for step in script.split(';') {
-            let Some(w) = front_window() else { return };
-            match step.split_once(':') {
-                Some(("popup", id)) => if let Some(t) = w.active_tab() { crate::ext::perform_action(id, &t) },
-                Some(("open", u)) => w.open_in_new_tab(u, true),
-                Some(("options", id)) => crate::ext::open_options(id),
-                Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
-                _ => {}
-            }
-        }
-    });
-    unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(12.0, false, &block) };
 }
 
 fn start_timers(_mtm: MainThreadMarker) {

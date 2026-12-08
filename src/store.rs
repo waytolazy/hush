@@ -111,6 +111,12 @@ pub struct Settings {
     /// WebRTC (RTCPeerConnection). Off: sites can't use STUN to learn your IP; video calls won't work.
     #[serde(default)]
     pub allow_webrtc: bool,
+    /// On quit, delete cookies and site storage for every site not in `keep_site_data`.
+    #[serde(default)]
+    pub clear_on_quit: bool,
+    /// Registrable domains (e.g. "google.com") whose data survives clear-on-quit.
+    #[serde(default)]
+    pub keep_site_data: Vec<String>,
 }
 
 fn yes() -> bool {
