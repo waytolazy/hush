@@ -108,6 +108,9 @@ pub struct Settings {
     pub blocker_allowlist: Vec<String>,
     #[serde(default)]
     pub disabled_extensions: Vec<String>,
+    /// WebRTC (RTCPeerConnection). Off: sites can't use STUN to learn your IP; video calls won't work.
+    #[serde(default)]
+    pub allow_webrtc: bool,
 }
 
 fn yes() -> bool {

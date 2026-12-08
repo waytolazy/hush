@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::Message;
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{msg_send, sel, ClassType, Message};
 use objc2_foundation::MainThreadMarker;
-use objc2_foundation::{NSError, NSString};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKUserContentController};
+use objc2_foundation::{NSArray, NSError, NSString};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKPreferences, WKUserContentController};
 use serde_json::{json, Value};
 
 use crate::store;
@@ -23,6 +24,46 @@ thread_local! {
     static HTTP_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static ACTIVE: RefCell<Vec<Retained<WKContentRuleList>>> = const { RefCell::new(Vec::new()) };
     static COMPILING: RefCell<bool> = const { RefCell::new(false) };
+}
+
+// ---------------- WebKit preferences ----------------
+
+/// Private WebKit setters are only called if this macOS version has them.
+unsafe fn responds(obj: &AnyObject, sel: Sel) -> bool {
+    msg_send![obj, respondsToSelector: sel]
+}
+
+/// Turn a WebKit feature flag (the same flags as Safari's Develop menu) on or off.
+unsafe fn set_feature(prefs: &WKPreferences, key: &str, on: bool) {
+    let cls = WKPreferences::class();
+    let has: bool = msg_send![cls, respondsToSelector: sel!(_features)];
+    if !has {
+        return;
+    }
+    let feats: Option<Retained<NSArray<AnyObject>>> = msg_send![cls, _features];
+    for f in feats.iter().flat_map(|a| a.iter()) {
+        let k: Option<Retained<NSString>> = msg_send![&*f, key];
+        if k.map(|k| k.to_string() == key).unwrap_or(false) {
+            let _: () = msg_send![prefs, _setEnabled: on, forFeature: &*f];
+            return;
+        }
+    }
+}
+
+/// Privacy settings applied to every tab's preferences.
+pub fn harden(prefs: &WKPreferences) {
+    let s = store::settings();
+    unsafe {
+        // WebRTC: off unless allowed, so pages can't ask a STUN server for your IP. Local IPs stay hidden either way.
+        let p: &AnyObject = prefs.as_ref();
+        if responds(p, sel!(_setPeerConnectionEnabled:)) {
+            let _: () = msg_send![p, _setPeerConnectionEnabled: s.allow_webrtc];
+        }
+        set_feature(prefs, "PeerConnectionEnabled", s.allow_webrtc);
+        if responds(p, sel!(_setICECandidateFilteringEnabled:)) {
+            let _: () = msg_send![p, _setICECandidateFilteringEnabled: true];
+        }
+    }
 }
 
 // ---------------- HTTPS upgrade ----------------

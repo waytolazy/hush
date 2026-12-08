@@ -415,6 +415,7 @@ pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
             prefs.setFraudulentWebsiteWarningEnabled(true);
             prefs.setElementFullscreenEnabled(true);
             prefs.setTabFocusesLinks(false);
+            crate::privacy::harden(&prefs);
             cfg.defaultWebpagePreferences().setAllowsContentJavaScript(true);
             cfg.setAllowsAirPlayForMediaPlayback(true);
             cfg.setSuppressesIncrementalRendering(false);
