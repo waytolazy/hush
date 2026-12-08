@@ -25,6 +25,10 @@ pub struct TabIvars {
     pub saved_state: RefCell<Option<Retained<AnyObject>>>,
     pub window: RefCell<Weak<HushWindow>>,
     pub upgraded: RefCell<Option<String>>,
+    /// HTTPS-Only warning shown for this http URL; "Continue" is only honored for it.
+    pub http_warning: RefCell<Option<String>>,
+    /// The next navigation is our own simulated warning page: let it through.
+    pub showing_warning: Cell<bool>,
 }
 
 define_class!(
@@ -146,6 +150,8 @@ impl HushTab {
             saved_state: RefCell::new(None),
             window: RefCell::new(Weak::from(window)),
             upgraded: RefCell::new(None),
+            http_warning: RefCell::new(None),
+            showing_warning: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }

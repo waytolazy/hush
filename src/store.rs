@@ -117,6 +117,9 @@ pub struct Settings {
     /// Registrable domains (e.g. "google.com") whose data survives clear-on-quit.
     #[serde(default)]
     pub keep_site_data: Vec<String>,
+    /// HTTPS-Only: when a site has no working HTTPS, show a warning instead of silently using http.
+    #[serde(default = "yes")]
+    pub https_only: bool,
 }
 
 fn yes() -> bool {
@@ -153,6 +156,7 @@ pub fn settings() -> Settings {
         let mut s: Settings = load("settings.json");
         if std::fs::metadata(profile_dir().join("settings.json")).is_err() {
             s.show_bookmarks_bar = true;
+            s.https_only = true;
         }
         s
     }).clone())

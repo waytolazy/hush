@@ -1034,13 +1034,47 @@ impl HushWindow {
                 return WKNavigationActionPolicy::Cancel;
             }
             let is_get = req.HTTPMethod().map(|m| m.to_string() == "GET").unwrap_or(true);
+            let tab = self.tab_for(wv).map(|(_, t)| t);
+            if main {
+                if let Some(tab) = &tab {
+                    // Our own simulated HTTPS-Only warning page.
+                    if tab.ivars().showing_warning.replace(false) {
+                        return WKNavigationActionPolicy::Allow;
+                    }
+                    // "Continue to HTTP site" on the warning page: only for the URL it warned about.
+                    if url.starts_with("hush://allow-http") {
+                        let want = url::Url::parse(&url).ok().and_then(|u| u.query_pairs().find(|(k, _)| k == "u").map(|(_, v)| v.to_string()));
+                        let warned = tab.ivars().http_warning.borrow_mut().take();
+                        if let (Some(w), Some(t)) = (warned, want) {
+                            if w == t {
+                                crate::privacy::remember_http(&urlutil::host_of(&t));
+                                self.load_in_tab(tab, &t);
+                            }
+                        }
+                        return WKNavigationActionPolicy::Cancel;
+                    }
+                }
+            }
             if main && is_get {
                 let mut target = urlutil::strip_tracking(&url);
                 let base = target.clone().unwrap_or_else(|| url.clone());
-                if crate::privacy::should_upgrade(&base) {
-                    if let Some(up) = urlutil::https_upgrade(&base) {
-                        if let Some((_, tab)) = self.tab_for(wv) { *tab.ivars().upgraded.borrow_mut() = Some(up.clone()); }
-                        target = Some(up);
+                let host = urlutil::host_of(&base);
+                if base.starts_with("http://") && !urlutil::is_local_host(&host) && crate::privacy::should_upgrade(&base) {
+                    let https_only = store::settings().https_only;
+                    // Sent back to http right after we upgraded: this site's HTTPS doesn't work.
+                    let bounced = tab.as_ref().and_then(|t| t.ivars().upgraded.borrow().clone())
+                        .map(|up| up.replacen("https://", "http://", 1) == base).unwrap_or(false);
+                    match (bounced, urlutil::https_upgrade(&base)) {
+                        (false, Some(up)) => {
+                            if let Some(t) = &tab { *t.ivars().upgraded.borrow_mut() = Some(up.clone()); }
+                            target = Some(up);
+                        }
+                        _ if https_only => {
+                            if let Some(t) = &tab { self.show_http_warning(t, wv, &base); }
+                            return WKNavigationActionPolicy::Cancel;
+                        }
+                        (true, _) => crate::privacy::remember_http(&host),
+                        _ => {}
                     }
                 }
                 if let Some(t) = target {
@@ -1072,10 +1106,13 @@ impl HushWindow {
         let upgraded = tab.ivars().upgraded.borrow_mut().take();
         if let Some(up) = upgraded {
             if up == failing {
-                let host = urlutil::host_of(&up);
-                crate::privacy::remember_http(&host);
                 let http = up.replacen("https://", "http://", 1);
-                self.load_in_tab(&tab, &http);
+                if store::settings().https_only {
+                    self.show_http_warning(&tab, wv, &http);
+                } else {
+                    crate::privacy::remember_http(&urlutil::host_of(&up));
+                    self.load_in_tab(&tab, &http);
+                }
                 return;
             }
         }
@@ -1085,6 +1122,17 @@ impl HushWindow {
             unsafe {
                 wv.loadSimulatedRequest_responseHTMLString(&NSURLRequest::requestWithURL(&u), &NSString::from_str(&html));
             }
+        }
+    }
+
+    /// HTTPS-Only: show a warning page for `http_url` instead of loading it insecurely.
+    fn show_http_warning(&self, tab: &HushTab, wv: &WKWebView, http_url: &str) {
+        *tab.ivars().http_warning.borrow_mut() = Some(http_url.to_string());
+        *tab.ivars().upgraded.borrow_mut() = None;
+        tab.ivars().showing_warning.set(true);
+        let html = crate::app::https_warning_page(http_url);
+        if let Some(u) = NSURL::URLWithString(&NSString::from_str(http_url)) {
+            unsafe { wv.loadSimulatedRequest_responseHTMLString(&NSURLRequest::requestWithURL(&u), &NSString::from_str(&html)) };
         }
     }
 

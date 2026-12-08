@@ -534,6 +534,24 @@ pub fn error_page(url: &str, msg: &str) -> String {
     )
 }
 
+/// HTTPS-Only warning, shown in place of an http page.
+pub fn https_warning_page(http_url: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let cont: String = url::form_urlencoded::byte_serialize(http_url.as_bytes()).collect();
+    format!(
+        r#"<!doctype html><meta charset=utf-8><title>Not secure</title><style>
+        html,body{{margin:0;height:100%;background:#000;color:#ddd;font:14px -apple-system,sans-serif;display:flex;align-items:center;justify-content:center}}
+        div{{max-width:540px;padding:24px}} h1{{font-size:20px;font-weight:600;margin:0 0 10px;color:#f2f2f2}}
+        p{{color:#8a8a8a;line-height:1.5}} code{{color:#ccc;word-break:break-all}} a{{color:#8ea6ff}}
+        .go{{display:inline-block;margin-top:8px;padding:7px 12px;border:1px solid #3a3a3a;border-radius:6px;color:#e0a060;text-decoration:none}}</style>
+        <div><h1>This site doesn't support a secure connection</h1>
+        <p><code>{}</code></p>
+        <p>HTTPS-Only mode is on. Over plain HTTP, anyone on your network (Wi-Fi owner, ISP) can read or change this page, including anything you type.</p>
+        <p><a class=go href="hush://allow-http?u={}">Continue to HTTP site</a> &nbsp; <a href="javascript:history.back()">Go back</a></p></div>"#,
+        esc(http_url), cont
+    )
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
