@@ -23,13 +23,13 @@ A native Rust (objc2) macOS browser using WebKit. Black (OLED) UI copied from th
 ## Extension status (Helium "Brady Main" profile)
 - Dark Mode Google Docs: works, popup OK.
 - Phantom: background OK. The toolbar click does nothing yet: it sets an empty popup and expects Chrome's side panel. The shim's `sidePanel`→popup mapping isn't taking effect; WebKit may be caching the service worker, or Phantom uses a different path. Still under investigation.
-- Bitwarden (Chrome build): background OK at low CPU. The popup stays stuck on its Angular spinner. The Firefox build spins at 99% CPU. Recommended alternative: the Bitwarden Mac App Store app's Safari extension, loaded via `WKWebExtension.extensionWithAppExtensionBundle`. That loader isn't implemented yet.
+- Bitwarden: use the Safari build. `ext::sync_app_extensions` copies Safari web extensions from `/Applications/*.app/Contents/PlugIns/*.appex/Contents/Resources` into the profile as `appex.<App>.<plugin>` (refreshed when the manifest version changes; new ones start disabled). `appex.Bitwarden.safari`: background OK at 0% CPU, popup renders. The Chrome build (popup spinner) and Firefox build (99% CPU) stay disabled.
 - Grammarly: spins at about 110% CPU and 500 MB. Disable by default.
 - Claude: background fails (WKWebExtensionContextErrorDomain code 6). Disable.
 - Chrome Remote Desktop: needs native messaging, so it's useless here. Disable.
 
 ## Remaining
-1. Finish Phantom (side panel) and decide on Bitwarden (Safari appex loader).
+1. Finish Phantom (side panel). Verify Bitwarden autofill (content scripts) after login.
 2. Disable Grammarly, Claude and Remote Desktop by default on import.
 3. Run the real first-run import into `root`. Needs the user: a keychain "Allow" prompt for "Helium Storage Key".
 4. `./bundle.sh install`, then the menu item "Make Hush the Default Browser" (macOS shows a confirmation).

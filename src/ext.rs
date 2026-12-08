@@ -76,6 +76,7 @@ pub fn init(mtm: MainThreadMarker) {
         CTRL.with(|c| { let _ = c.set(ctrl); });
         DELEGATE.with(|d| { let _ = d.set(del); });
     }
+    sync_app_extensions();
     let disabled = store::settings().disabled_extensions;
     if let Ok(rd) = std::fs::read_dir(ext_dir()) {
         for e in rd.flatten() {
@@ -85,6 +86,41 @@ pub fn init(mtm: MainThreadMarker) {
             }
         }
     }
+}
+
+/// Safari web extensions bundled in installed Mac apps (e.g. Bitwarden.app's safari.appex) are
+/// plain unpacked WebKit extensions under Contents/Resources. Copy each into the profile as
+/// `appex.<App>.<plugin>` and refresh the copy when the app ships a new version.
+fn sync_app_extensions() {
+    let Ok(apps) = std::fs::read_dir("/Applications") else { return };
+    for app in apps.flatten() {
+        let Ok(plugins) = std::fs::read_dir(app.path().join("Contents/PlugIns")) else { continue };
+        for p in plugins.flatten() {
+            let src = p.path().join("Contents/Resources");
+            let Some(ver) = manifest_version(&src) else { continue };
+            let stem = |x: &Path| x.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let dst = ext_dir().join(format!("appex.{}.{}", stem(&app.path()), stem(&p.path())));
+            let stamp = dst.join(".hush-src-version");
+            if std::fs::read_to_string(&stamp).ok().as_deref() == Some(ver.as_str()) {
+                continue;
+            }
+            let first = !dst.exists();
+            std::fs::remove_dir_all(&dst).ok();
+            if crate::import::copy_dir(&src, &dst).is_ok() {
+                std::fs::write(&stamp, &ver).ok();
+                // Found, not chosen: start off until enabled from the Extensions menu.
+                let id = dst.file_name().unwrap().to_string_lossy().to_string();
+                if first {
+                    store::update_settings(|s| if !s.disabled_extensions.contains(&id) { s.disabled_extensions.push(id) });
+                }
+            }
+        }
+    }
+}
+
+fn manifest_version(dir: &Path) -> Option<String> {
+    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).ok()?).ok()?;
+    m.get("version")?.as_str().map(String::from)
 }
 
 const COMPAT_JS: &str = include_str!("../assets/ext-compat.js");
