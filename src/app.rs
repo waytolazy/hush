@@ -17,7 +17,7 @@ use objc2_foundation::{
     NSNotification, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURLResponse, NSUUID, NSURL,
 };
 use objc2_web_kit::{
-    WKDownload, WKDownloadDelegate, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler,
+    WKContentWorld, WKDownload, WKDownloadDelegate, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler,
     WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore,
 };
@@ -393,6 +393,15 @@ fn init_shared(mtm: MainThreadMarker) {
             false,
         );
         if std::env::var("HUSH_PASSKEYS").is_err() { ucc.addUserScript(&no_passkeys); }
+        // Referrer floor, in an isolated world pages can't see.
+        let referrer = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(include_str!("../assets/referrer-floor.js")),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+            &WKContentWorld::defaultClientWorld(mtm),
+        );
+        ucc.addUserScript(&referrer);
     }
     let id = store::settings().data_store_id.unwrap_or_else(|| {
         let id = NSUUID::new().UUIDString().to_string();
