@@ -219,6 +219,56 @@ define_class!(
 
         #[unsafe(method(installExtensionFolder:))]
         fn a_install_ext(&self, _s: Option<&AnyObject>) { crate::ext::install_from_folder(self.mtm()); }
+
+        // ---- Privacy menu ----
+        #[unsafe(method(toggleHttpsOnly:))]
+        fn a_https_only(&self, _s: Option<&AnyObject>) { store::update_settings(|s| s.https_only = !s.https_only); }
+
+        #[unsafe(method(toggleGoogleAds:))]
+        fn a_google_ads(&self, _s: Option<&AnyObject>) {
+            store::update_settings(|s| s.block_google_ads = !s.block_google_ads);
+            crate::privacy::install(&user_content());
+        }
+
+        #[unsafe(method(toggleWebRTC:))]
+        fn a_webrtc(&self, _s: Option<&AnyObject>) { store::update_settings(|s| s.allow_webrtc = !s.allow_webrtc); }
+
+        #[unsafe(method(toggleClearOnQuit:))]
+        fn a_clear_on_quit(&self, _s: Option<&AnyObject>) { store::update_settings(|s| s.clear_on_quit = !s.clear_on_quit); }
+
+        #[unsafe(method(toggleKeepSite:))]
+        fn a_keep_site(&self, _s: Option<&AnyObject>) {
+            let Some(site) = current_site() else { return };
+            store::update_settings(|s| {
+                if let Some(i) = s.keep_site_data.iter().position(|k| *k == site) { s.keep_site_data.remove(i); } else { s.keep_site_data.push(site.clone()); s.keep_site_data.sort(); }
+            });
+        }
+
+        #[unsafe(method(removeKeptSite:))]
+        fn a_remove_kept(&self, sender: &NSMenuItem) {
+            let site = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string());
+            if let Some(site) = site { store::update_settings(|s| s.keep_site_data.retain(|k| *k != site)); }
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, item: &NSMenuItem) -> objc2::runtime::Bool {
+            let s = store::settings();
+            let on = |b: bool| if b { objc2_app_kit::NSControlStateValueOn } else { objc2_app_kit::NSControlStateValueOff };
+            match item.action().map(|a| a.name().to_str().unwrap_or("").to_string()).as_deref() {
+                Some("toggleHttpsOnly:") => item.setState(on(s.https_only)),
+                Some("toggleGoogleAds:") => item.setState(on(s.block_google_ads)),
+                Some("toggleWebRTC:") => item.setState(on(s.allow_webrtc)),
+                Some("toggleClearOnQuit:") => item.setState(on(s.clear_on_quit)),
+                Some("toggleKeepSite:") => {
+                    let site = current_site();
+                    item.setTitle(&NSString::from_str(&match &site { Some(h) => format!("Keep Data for {h} on Quit"), None => "Keep Data for This Site on Quit".into() }));
+                    item.setState(on(site.as_ref().map(|h| s.keep_site_data.contains(h)).unwrap_or(false)));
+                    return objc2::runtime::Bool::new(site.is_some());
+                }
+                _ => {}
+            }
+            objc2::runtime::Bool::YES
+        }
     }
 );
 
@@ -363,6 +413,24 @@ fn dev_script() {
                         });
                         unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(code), Some(&print)) }
                     },
+                    Some(("action", a)) => {
+                        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+                        let sel = Sel::register(&std::ffi::CString::new(a).unwrap());
+                        let ok = unsafe { app.sendAction_to_from(sel, None, None) };
+                        eprintln!("hush: action {a} handled={ok}");
+                    }
+                    Some(("menu", _)) => {
+                        let m = overflow_menu(MainThreadMarker::new().unwrap(), false);
+                        let privacy = m.itemWithTitle(ns_string!("Privacy")).and_then(|i| i.submenu());
+                        if let Some(p) = privacy {
+                            p.update();
+                            for i in p.itemArray().iter() {
+                                if i.isSeparatorItem() { continue; }
+                                let sub = i.submenu().map(|sm| sm.itemArray().iter().map(|x| x.title().to_string()).collect::<Vec<_>>());
+                                eprintln!("hush: menu [{}] {} enabled={} {:?}", if i.state() == objc2_app_kit::NSControlStateValueOn { "x" } else { " " }, i.title(), i.isEnabled(), sub.unwrap_or_default());
+                            }
+                        }
+                    }
                     Some(("quit", _)) => NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).terminate(None),
                     _ => {}
                 }
@@ -698,6 +766,44 @@ pub fn downloads_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     menu
 }
 
+/// Registrable domain of the front tab, if it's a web page.
+fn current_site() -> Option<String> {
+    let url = front_window()?.active_tab()?.url();
+    if !url.starts_with("http") { return None; }
+    let host = crate::urlutil::host_of(&url);
+    (!host.is_empty()).then(|| crate::urlutil::site_of(&host))
+}
+
+/// Privacy settings. Checkmarks are set in `validateMenuItem:`.
+fn privacy_menu(parent: &NSMenu, mtm: MainThreadMarker, with_keep_list: bool) {
+    let none = NSEventModifierFlags::empty();
+    let m = submenu(parent, mtm, "Privacy");
+    add(&m, mtm, "HTTPS-Only Mode", "toggleHttpsOnly:", "", none)
+        .setToolTip(Some(ns_string!("Warn before loading a site over plain http, which your network can read and change.")));
+    add(&m, mtm, "Block Google Ads & Analytics Everywhere", "toggleGoogleAds:", "", none)
+        .setToolTip(Some(ns_string!("Block Google's ad and analytics servers on every site, including Google's own.")));
+    add(&m, mtm, "Allow WebRTC (new tabs)", "toggleWebRTC:", "", none)
+        .setToolTip(Some(ns_string!("Needed for video calls in the browser. Off: sites can't use WebRTC to learn your IP address.")));
+    m.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&m, mtm, "Clear Site Data on Quit", "toggleClearOnQuit:", "", none)
+        .setToolTip(Some(ns_string!("On quit, delete cookies and storage for every site not on the keep-list, so trackers can't remember you.")));
+    add(&m, mtm, "Keep Data for This Site on Quit", "toggleKeepSite:", "", none);
+    if with_keep_list {
+        let kept = store::settings().keep_site_data;
+        let list = submenu(&m, mtm, &format!("Sites Kept on Quit ({})", kept.len()));
+        if kept.is_empty() {
+            let i = menu_item(mtm, "None yet: open a site and choose Keep Data", None, "");
+            i.setEnabled(false);
+            list.addItem(&i);
+        }
+        for site in kept {
+            let i = menu_item(mtm, &format!("Remove {site}"), Some(sel!(removeKeptSite:)), "");
+            unsafe { i.setRepresentedObject(Some(&NSString::from_str(&site))) };
+            list.addItem(&i);
+        }
+    }
+}
+
 // ---------------- menus ----------------
 
 fn menu_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, key: &str) -> Retained<NSMenuItem> {
@@ -778,6 +884,8 @@ fn build_main_menu(mtm: MainThreadMarker) {
     add(&view, mtm, "Toggle Tracker Blocking for Site", "toggleShield:", "", cmd);
     add(&view, mtm, "Enter Full Screen", "toggleFullScreen:", "f", cmd | ctrl);
 
+    privacy_menu(&main, mtm, false);
+
     let hist = submenu(&main, mtm, "History");
     add(&hist, mtm, "Back", "hushBack:", "[", cmd);
     add(&hist, mtm, "Forward", "hushForward:", "]", cmd);
@@ -820,6 +928,7 @@ pub fn overflow_menu(mtm: MainThreadMarker, _private: bool) -> Retained<NSMenu> 
     add(&m, mtm, "Downloads", "showDownloadsFolder:", "", none);
     let ext = submenu(&m, mtm, "Extensions");
     crate::ext::fill_menu(&ext, mtm);
+    privacy_menu(&m, mtm, true);
     m.addItem(&NSMenuItem::separatorItem(mtm));
     add(&m, mtm, "Clear Browsing Data…", "clearBrowsingData:", "", none);
     add(&m, mtm, "Import from Helium…", "importHelium:", "", none);

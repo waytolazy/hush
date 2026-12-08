@@ -125,6 +125,19 @@ pub fn is_local_host(host: &str) -> bool {
     false
 }
 
+/// Registrable domain ("mail.google.com" -> "google.com", "bbc.co.uk" -> "bbc.co.uk").
+/// Approximate (no public suffix list): handles common two-part country suffixes.
+pub fn site_of(host: &str) -> String {
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    if labels.len() <= 2 || host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    let n = labels.len();
+    let two_part = labels[n - 1].len() == 2 && matches!(labels[n - 2], "co" | "com" | "org" | "net" | "ac" | "gov" | "edu" | "ne" | "or");
+    let keep = if two_part { 3 } else { 2 };
+    labels[n - keep..].join(".")
+}
+
 pub fn host_of(u: &str) -> String {
     Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
 }
@@ -144,6 +157,15 @@ mod tests {
         assert_eq!(input_to_url("c++"), "https://duckduckgo.com/?q=c%2B%2B");
         assert_eq!(input_to_url("192.168.1.1"), "http://192.168.1.1");
         assert_eq!(input_to_url("8.8.8.8"), "https://8.8.8.8");
+    }
+
+    #[test]
+    fn site() {
+        assert_eq!(site_of("mail.google.com"), "google.com");
+        assert_eq!(site_of("google.com"), "google.com");
+        assert_eq!(site_of("www.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_of("a.b.github.io"), "github.io");
+        assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
     }
 
     #[test]
