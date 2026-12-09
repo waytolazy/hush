@@ -47,15 +47,14 @@ Last run (2026-12-07, macOS 26.6.2): 1 pass. 2 **fails outside Hush**: AT&T reso
 
 ## Extension status (Helium "Brady Main" profile)
 - Dark Mode Google Docs: works, popup OK.
-- Phantom: background OK. The toolbar click does nothing yet: it sets an empty popup and expects Chrome's side panel. The shim's `sidePanel`→popup mapping isn't taking effect; WebKit may be caching the service worker, or Phantom uses a different path. Still under investigation.
+- Phantom: background OK. The shim maps its side panel to the toolbar popup (`popup.html?sidePanel=1`), but WebKit sizes popovers to content and a side-panel page has none, so the popover was 16x8 ("click does nothing"). Fixed: `ext::show_side_panel` shows side-panel pages in a fixed 375x600 popover (also when an extension clears its popup). Verified in a fresh devtest profile: page loads at 375x600, React mounts, but the wallet view is empty there (no wallet; onboarding normally opens in a tab). Not yet tried with a real wallet: Phantom is still disabled in `root` (Extensions menu).
 - Bitwarden: use the Safari build. `ext::sync_app_extensions` copies Safari web extensions from `/Applications/*.app/Contents/PlugIns/*.appex/Contents/Resources` into the profile as `appex.<App>.<plugin>` (refreshed when the manifest version changes; new ones start disabled). `appex.Bitwarden.safari`: background OK at 0% CPU, popup renders. The Chrome build (popup spinner) and Firefox build (99% CPU) stay disabled.
 - Grammarly: spins at about 110% CPU and 500 MB. Disable by default.
 - Claude: background fails (WKWebExtensionContextErrorDomain code 6). Disable.
 - Chrome Remote Desktop: needs native messaging, so it's useless here. Disable.
 
 ## Remaining
-1. Finish Phantom (side panel). Verify Bitwarden autofill (content scripts) after login.
-2. Disable Grammarly, Claude and Remote Desktop by default on import.
-3. Run the real first-run import into `root`. Needs the user: a keychain "Allow" prompt for "Helium Storage Key".
-4. `./bundle.sh install`, then the menu item "Make Hush the Default Browser" (macOS shows a confirmation).
-5. Cleanup: compiler warnings, the dead `store::session/set_session`, `ui::font_medium`.
+Done (2026-12-09): import into `root`, default browser, known-bad extensions off on import (`import::KNOWN_BAD`), zero clippy warnings, install.
+1. Needs the user: enable Phantom in `root`, unlock the wallet, click the toolbar button. If the panel is blank, debug with `HUSH_DEV_SCRIPT2=popupstate:bfnaelmomeimhlpmgjnjophhpkkoljpa` and the log server.
+2. Needs the user: log in to Bitwarden (Safari build) and check autofill on a login page.
+3. Note: `./bundle.sh install` runs `pkill -x hush`, which quits the running browser. To install without quitting: `./bundle.sh`, then replace /Applications/Hush.app (the new build is used next launch).
