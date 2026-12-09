@@ -1098,7 +1098,7 @@ impl HushWindow {
             return;
         }
         let Some((_, tab)) = self.tab_for(wv) else { return };
-        let failing = unsafe { err.userInfo().objectForKey(ns_string!("NSErrorFailingURLStringKey")) }
+        let failing = err.userInfo().objectForKey(ns_string!("NSErrorFailingURLStringKey"))
             .and_then(|o| o.downcast::<NSString>().ok())
             .map(|s| s.to_string())
             .unwrap_or_else(|| tab.url());

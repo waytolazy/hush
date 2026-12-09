@@ -39,8 +39,11 @@ pub fn font(size: f64) -> Retained<NSFont> {
     unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightRegular) }
 }
 
+/// Symbol cache key: (name, color bits, point size).
+type SymbolCache = std::collections::HashMap<(String, u64, u32), Option<Retained<NSImage>>>;
+
 thread_local! {
-    static SYMBOLS: std::cell::RefCell<std::collections::HashMap<(String, u64, u32), Option<Retained<NSImage>>>> = Default::default();
+    static SYMBOLS: std::cell::RefCell<SymbolCache> = Default::default();
 }
 
 /// SF Symbol rendered in a fixed color (cached).
@@ -93,7 +96,7 @@ pub fn text_width(s: &str, font: &NSFont) -> f64 {
 
 pub fn fill_round(r: NSRect, radius: f64, color: &NSColor) {
     color.setFill();
-    unsafe { NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius) }.fill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius).fill();
 }
 
 pub fn draw_image(img: &NSImage, r: NSRect) {
@@ -147,16 +150,14 @@ impl FlippedView {
 pub fn set_layer_bg(v: &NSView, color: u32, radius: f64, border: Option<(u32, f64)>) {
     v.setWantsLayer(true);
     if let Some(layer) = v.layer() {
-        unsafe {
-            let cg = rgb(color).CGColor();
-            layer.setBackgroundColor(Some(&cg));
-            layer.setCornerRadius(radius);
-            if let Some((bc, w)) = border {
-                layer.setBorderColor(Some(&rgb(bc).CGColor()));
-                layer.setBorderWidth(w);
-            } else {
-                layer.setBorderWidth(0.0);
-            }
+        let cg = rgb(color).CGColor();
+        layer.setBackgroundColor(Some(&cg));
+        layer.setCornerRadius(radius);
+        if let Some((bc, w)) = border {
+            layer.setBorderColor(Some(&rgb(bc).CGColor()));
+            layer.setBorderWidth(w);
+        } else {
+            layer.setBorderWidth(0.0);
         }
     }
 }

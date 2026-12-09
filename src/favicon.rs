@@ -67,7 +67,7 @@ fn session() -> Retained<NSURLSession> {
 /// Fetch `icon_url` for `host`; calls `done` on the main thread when an image is ready.
 pub fn fetch(host: String, icon_url: &str, done: impl Fn(Retained<NSImage>) + 'static) {
     let Some(url) = NSURL::URLWithString(&NSString::from_str(icon_url)) else { return };
-    let scheme = unsafe { url.scheme() }.map(|s| s.to_string()).unwrap_or_default();
+    let scheme = url.scheme().map(|s| s.to_string()).unwrap_or_default();
     if scheme != "https" && scheme != "http" && scheme != "data" {
         return;
     }
@@ -84,7 +84,7 @@ pub fn fetch(host: String, icon_url: &str, done: impl Fn(Retained<NSImage>) + 's
         }
     });
     let task = unsafe { session().dataTaskWithURL_completionHandler(&url, &block) };
-    unsafe { task.resume() };
+    task.resume();
 }
 
 pub fn clear() {

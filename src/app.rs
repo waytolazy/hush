@@ -506,7 +506,7 @@ fn init_shared(mtm: MainThreadMarker) {
         store::update_settings(|s| s.data_store_id = Some(id.clone()));
         id
     });
-    let uuid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&id)).unwrap_or_else(NSUUID::new);
+    let uuid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&id)).unwrap_or_default();
     let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&uuid, mtm) };
     crate::privacy::harden_store(&store);
     let scheme = SchemeHandler::new(mtm);
@@ -947,16 +947,16 @@ fn make_default_browser() {
     let app_url = objc2_foundation::NSBundle::mainBundle().bundleURL();
     for scheme in ["http", "https"] {
         let block = RcBlock::new(|_e: *mut NSError| {});
-        unsafe { ws.setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(&app_url, &NSString::from_str(scheme), Some(&block)) };
+        ws.setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(&app_url, &NSString::from_str(scheme), Some(&block));
     }
     let block = RcBlock::new(|_e: *mut NSError| {});
     if let Some(html) = objc2_uniform_type_html() {
-        unsafe { ws.setDefaultApplicationAtURL_toOpenContentType_completionHandler(&app_url, &html, Some(&block)) };
+        ws.setDefaultApplicationAtURL_toOpenContentType_completionHandler(&app_url, &html, Some(&block));
     }
 }
 
 fn objc2_uniform_type_html() -> Option<Retained<objc2_uniform_type_identifiers::UTType>> {
-    unsafe { objc2_uniform_type_identifiers::UTType::typeWithIdentifier(ns_string!("public.html")) }
+    objc2_uniform_type_identifiers::UTType::typeWithIdentifier(ns_string!("public.html"))
 }
 
 fn clear_browsing_data(mtm: MainThreadMarker) {

@@ -62,7 +62,7 @@ pub fn init(mtm: MainThreadMarker) {
         store::update_settings(|s| s.extension_store_id = Some(id.clone()));
         id
     });
-    let uuid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&id)).unwrap_or_else(NSUUID::new);
+    let uuid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&id)).unwrap_or_default();
     unsafe {
         let cfg = WKWebExtensionControllerConfiguration::configurationWithIdentifier(&uuid, mtm);
         cfg.setDefaultWebsiteDataStore(Some(&crate::app::data_store()));
@@ -448,7 +448,7 @@ pub fn fill_menu(menu: &NSMenu, mtm: MainThreadMarker) {
             names.push((id, name));
         }
     }
-    names.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    names.sort_by_key(|a| a.1.to_lowercase());
     if names.is_empty() {
         let it = NSMenuItem::new(mtm);
         it.setTitle(ns_string!("No extensions"));

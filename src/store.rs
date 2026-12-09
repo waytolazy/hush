@@ -270,7 +270,7 @@ pub fn suggest(q: &str, limit: usize) -> Vec<Suggestion> {
             }
         }
     }
-    let like = format!("%{}%", q.replace('%', "").replace('_', ""));
+    let like = format!("%{}%", q.replace(['%', '_'], ""));
     let prefix_a = format!("https://{}%", q);
     let prefix_b = format!("https://www.{}%", q);
     with_history(|c| {
