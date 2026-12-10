@@ -649,6 +649,18 @@ pub fn open_options(id: &str) {
     if let Some(w) = crate::app::front_window() { w.open_in_new_tab(&url.to_string(), true); }
 }
 
+/// Whether `src` can be copied to `dst`. Refuses an existing target, which includes picking the
+/// installed copy itself (copying a file onto itself truncates it), and a target inside `src`
+/// (the copy would walk into its own output).
+fn install_target_free(src: &Path, dst: &Path) -> bool {
+    if dst.exists() {
+        return false;
+    }
+    let (Ok(src), Some(parent), Some(name)) = (src.canonicalize(), dst.parent(), dst.file_name()) else { return false };
+    let Ok(parent) = parent.canonicalize() else { return false };
+    !parent.join(name).starts_with(&src)
+}
+
 pub fn install_from_folder(mtm: MainThreadMarker) {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseDirectories(true);
@@ -664,7 +676,7 @@ pub fn install_from_folder(mtm: MainThreadMarker) {
     }
     let id: String = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "extension".into());
     let dst = ext_dir().join(&id);
-    if crate::import::copy_dir(&src, &dst).is_ok() {
+    if install_target_free(&src, &dst) && crate::import::copy_dir(&src, &dst).is_ok() {
         load(&dst, &id);
     }
 }
@@ -868,5 +880,20 @@ mod tests {
         let d = ext("broken", "{", &[]);
         assert_eq!(manifest_name(&d.0), None);
         assert_eq!(manifest_name(Path::new("/nonexistent/hush")), None);
+    }
+
+    #[test]
+    fn install_target() {
+        let src = ext("inst", r#"{"name": "x"}"#, &[]);
+        let fresh = std::env::temp_dir().join(format!("hush-test-{}-install-target", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh);
+        // Picking the installed copy itself, or a folder inside it: refused.
+        assert!(!install_target_free(&src.0, &src.0));
+        assert!(!install_target_free(&src.0, &src.0.join("sub")));
+        // Target already exists (another install with the same id): refused.
+        let other = ext("inst-other", r#"{"name": "y"}"#, &[]);
+        assert!(!install_target_free(&src.0, &other.0));
+        // Fresh target outside the source: allowed.
+        assert!(install_target_free(&src.0, &fresh));
     }
 }
