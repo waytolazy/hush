@@ -26,6 +26,49 @@ thread_local! {
     static HTTP_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static ACTIVE: RefCell<Vec<Retained<WKContentRuleList>>> = const { RefCell::new(Vec::new()) };
     static COMPILING: RefCell<bool> = const { RefCell::new(false) };
+    static LAUNCH_GATE: RefCell<Gate> = RefCell::new(Gate::default());
+}
+
+type Job0 = Box<dyn FnOnce()>;
+
+/// Work held back until the blocker's rule lists are attached (so the first pages of a launch
+/// don't load unblocked). Once open, it stays open.
+#[derive(Default)]
+struct Gate {
+    open: bool,
+    queue: Vec<Job0>,
+}
+
+impl Gate {
+    /// Queue `f`, or hand it back to run now if the gate is already open.
+    fn defer(&mut self, f: Job0) -> Option<Job0> {
+        if self.open {
+            return Some(f);
+        }
+        self.queue.push(f);
+        None
+    }
+
+    /// Open the gate and take everything queued so far.
+    fn open(&mut self) -> Vec<Job0> {
+        self.open = true;
+        std::mem::take(&mut self.queue)
+    }
+}
+
+/// Run `f` once the blocker is attached (immediately if it already is).
+pub fn when_ready(f: impl FnOnce() + 'static) {
+    if let Some(f) = LAUNCH_GATE.with(|g| g.borrow_mut().defer(Box::new(f))) {
+        f();
+    }
+}
+
+/// Mark the blocker as attached (or skipped) and run the work waiting for it.
+pub fn set_ready() {
+    let queued = LAUNCH_GATE.with(|g| g.borrow_mut().open());
+    for f in queued {
+        f();
+    }
 }
 
 // ---------------- WebKit preferences ----------------
@@ -492,6 +535,7 @@ fn apply(ucc: &WKUserContentController, lists: Vec<Retained<WKContentRuleList>>)
         }
     }
     ACTIVE.with(|a| *a.borrow_mut() = lists);
+    set_ready();
 }
 
 /// Attach the blocker to `ucc`, compiling the lists only when they changed.
@@ -626,6 +670,24 @@ fn finish(job: &Rc<RefCell<Job>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_defers_until_open() {
+        let log = Rc::new(RefCell::new(vec![]));
+        let mut g = Gate::default();
+        let l = log.clone();
+        assert!(g.defer(Box::new(move || l.borrow_mut().push(1))).is_none());
+        let l = log.clone();
+        assert!(g.defer(Box::new(move || l.borrow_mut().push(2))).is_none());
+        assert!(log.borrow().is_empty(), "nothing may run before the blocker is attached");
+        for f in g.open() { f(); }
+        assert_eq!(*log.borrow(), vec![1, 2]);
+        assert!(g.open().is_empty(), "queued work runs once");
+        let l = log.clone();
+        let f = g.defer(Box::new(move || l.borrow_mut().push(3))).expect("runs at once when open");
+        f();
+        assert_eq!(*log.borrow(), vec![1, 2, 3]);
+    }
 
     #[test]
     fn regex() {
