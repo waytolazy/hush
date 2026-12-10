@@ -142,6 +142,39 @@ pub fn http_nav(url: &str, may_upgrade: bool, last_upgrade: Option<&str>, https_
     }
 }
 
+/// A main-frame non-GET (form POST, 307 redirect of a POST) to http://. It can't be replayed as
+/// an https GET, so with HTTPS-Only on it is cancelled and the warning page shown instead of
+/// sending the body in cleartext. `may_upgrade` is false for hosts the user chose to keep on http.
+pub fn block_http_post(url: &str, https_only: bool, may_upgrade: bool) -> bool {
+    https_only && may_upgrade && url.starts_with("http://") && !is_local_host(&host_of(url))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum External {
+    /// Hand to the system without asking (mailto:, tel:, ...).
+    Open,
+    /// Ask the user first.
+    Confirm,
+    /// Do nothing.
+    Block,
+}
+
+/// What to do with a navigation to a non-web scheme. Only a user-clicked link from the top-level
+/// page may launch another app; scripts, iframes and redirects are blocked silently.
+pub fn external_handler(scheme: &str, top_level: bool, user_click: bool) -> External {
+    let s = scheme.to_ascii_lowercase();
+    if !top_level || !user_click
+        || matches!(s.as_str(), "smb" | "afp" | "nfs" | "vnc" | "ssh" | "sftp" | "telnet" | "ftp" | "ftps" | "x-apple.systempreferences")
+    {
+        return External::Block;
+    }
+    if matches!(s.as_str(), "mailto" | "tel" | "sms" | "facetime" | "facetime-audio") {
+        External::Open
+    } else {
+        External::Confirm
+    }
+}
+
 /// A load failed. If it was the https URL we upgraded to, returns its http:// URL to fall back
 /// to (HTTPS-Only shows a warning for it instead of loading it).
 pub fn failed_upgrade(upgraded: Option<&str>, failing: &str) -> Option<String> {
@@ -181,6 +214,21 @@ pub fn site_of(host: &str) -> String {
     labels[n - keep..].join(".")
 }
 
+/// May Hush itself fetch `icon_url` as the favicon of `page_url`? Only https (or an inline
+/// `data:` image) from a non-local host on the page's own registrable domain. Anything else
+/// would let a page make Hush contact third parties outside the content blocker.
+pub fn favicon_allowed(page_url: &str, icon_url: &str) -> bool {
+    if icon_url.starts_with("data:") {
+        return true;
+    }
+    let (Ok(page), Ok(icon)) = (Url::parse(page_url), Url::parse(icon_url)) else { return false };
+    if icon.scheme() != "https" {
+        return false;
+    }
+    let (Some(ph), Some(ih)) = (page.host_str(), icon.host_str()) else { return false };
+    !is_local_host(ih) && !is_local_host(ph) && site_of(ph).eq_ignore_ascii_case(&site_of(ih))
+}
+
 pub fn host_of(u: &str) -> String {
     Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
 }
@@ -188,6 +236,42 @@ pub fn host_of(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favicon_fetch_restrictions() {
+        let page = "https://www.example.com/a";
+        assert!(favicon_allowed(page, "https://www.example.com/favicon.ico"));
+        assert!(favicon_allowed(page, "https://static.example.com/i.png"));
+        assert!(favicon_allowed(page, "data:image/png;base64,AAAA"));
+        assert!(!favicon_allowed(page, "https://ads.tracker.net/px.gif?uid=1"));
+        assert!(!favicon_allowed(page, "http://www.example.com/favicon.ico"));
+        assert!(!favicon_allowed(page, "https://192.168.1.1/i.png"));
+        assert!(!favicon_allowed("https://192.168.1.1/", "https://192.168.1.1/i.png"));
+        assert!(!favicon_allowed(page, "https://localhost/i.png"));
+        assert!(!favicon_allowed(page, "https://example.com.evil.net/i.png"));
+    }
+
+    #[test]
+    fn http_post_blocked_under_https_only() {
+        assert!(block_http_post("http://example.org/login", true, true));
+        assert!(!block_http_post("http://example.org/login", false, true));
+        assert!(!block_http_post("http://example.org/login", true, false));
+        assert!(!block_http_post("https://example.org/login", true, true));
+        assert!(!block_http_post("http://localhost:3000/login", true, true));
+        assert!(!block_http_post("http://192.168.1.5/login", true, true));
+    }
+
+    #[test]
+    fn external_handlers_need_a_user_click() {
+        use External::*;
+        assert_eq!(external_handler("mailto", true, true), Open);
+        assert_eq!(external_handler("zoommtg", true, true), Confirm);
+        assert_eq!(external_handler("vnc", true, true), Block);
+        assert_eq!(external_handler("SMB", true, true), Block);
+        assert_eq!(external_handler("mailto", true, false), Block);
+        assert_eq!(external_handler("mailto", false, true), Block);
+        assert_eq!(external_handler("zoommtg", false, false), Block);
+    }
 
     #[test]
     fn input() {

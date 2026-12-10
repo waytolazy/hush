@@ -1019,9 +1019,29 @@ impl HushWindow {
             };
             let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
             if !matches!(scheme.as_str(), "http" | "https" | "about" | "blob" | "data" | "hush" | "file" | "webkit-extension" | "javascript") {
-                // mailto:, tel:, zoommtg:, etc. go to the system.
-                if let Some(u) = NSURL::URLWithString(&NSString::from_str(&url)) {
-                    NSWorkspace::sharedWorkspace().openURL(&u);
+                // mailto:, tel:, zoommtg:, etc. go to the system, but only for a user-clicked
+                // link in the top-level page (new-window links have no target frame yet).
+                let top = match action.targetFrame() {
+                    Some(f) => f.isMainFrame(),
+                    None => action.sourceFrame().map(|f| f.isMainFrame()).unwrap_or(false),
+                };
+                let clicked = action.navigationType() == WKNavigationType::LinkActivated;
+                let open = match urlutil::external_handler(&scheme, top, clicked) {
+                    urlutil::External::Open => true,
+                    urlutil::External::Confirm => {
+                        let alert = NSAlert::new(MainThreadMarker::new().expect("main thread"));
+                        alert.setMessageText(&NSString::from_str(&format!("Open this “{scheme}” link in another app?")));
+                        alert.setInformativeText(&NSString::from_str(&url.chars().take(200).collect::<String>()));
+                        alert.addButtonWithTitle(ns_string!("Open"));
+                        alert.addButtonWithTitle(ns_string!("Cancel"));
+                        alert.runModal() == NSAlertFirstButtonReturn
+                    }
+                    urlutil::External::Block => false,
+                };
+                if open {
+                    if let Some(u) = NSURL::URLWithString(&NSString::from_str(&url)) {
+                        NSWorkspace::sharedWorkspace().openURL(&u);
+                    }
                 }
                 return WKNavigationActionPolicy::Cancel;
             }
@@ -1051,6 +1071,10 @@ impl HushWindow {
                         return WKNavigationActionPolicy::Cancel;
                     }
                 }
+            }
+            if main && !is_get && urlutil::block_http_post(&url, store::settings().https_only, crate::privacy::should_upgrade(&url)) {
+                if let Some(t) = &tab { self.show_http_warning(t, wv, &url); }
+                return WKNavigationActionPolicy::Cancel;
             }
             if main && is_get {
                 let mut target = urlutil::strip_tracking(&url);
@@ -1130,10 +1154,12 @@ impl HushWindow {
 
     fn load_favicon(&self, tab: &HushTab, wv: &WKWebView) {
         let url = tab.url();
-        if !url.starts_with("http") {
+        // Private windows: no favicon fetch, no disk cache, nothing shared with normal windows.
+        if self.is_private() || !url.starts_with("http") {
             return;
         }
         let host = urlutil::host_of(&url);
+        let page_url = url.clone();
         let id = tab.ivars().id;
         let weak = objc2::rc::Weak::from(self);
         let js = r#"(() => { const l = [...document.querySelectorAll('link[rel~="icon"],link[rel="shortcut icon"],link[rel="apple-touch-icon"]')];
@@ -1141,6 +1167,10 @@ impl HushWindow {
             return pick ? pick.href : location.origin + '/favicon.ico'; })()"#;
         let block = RcBlock::new(move |res: *mut AnyObject, _err: *mut NSError| {
             let Some(href) = (unsafe { res.as_ref() }).and_then(|o| o.downcast_ref::<NSString>()).map(|s| s.to_string()) else { return };
+            // Page-chosen URL: only same-site https (or inline data:), never trackers or LAN hosts.
+            if !urlutil::favicon_allowed(&page_url, &href) {
+                return;
+            }
             let weak = weak.clone();
             crate::favicon::fetch(host.clone(), &href, move |img| {
                 let Some(w) = weak.load() else { return };
