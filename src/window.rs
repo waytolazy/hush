@@ -1130,10 +1130,12 @@ impl HushWindow {
 
     fn load_favicon(&self, tab: &HushTab, wv: &WKWebView) {
         let url = tab.url();
-        if !url.starts_with("http") {
+        // Private windows: no favicon fetch, no disk cache, nothing shared with normal windows.
+        if self.is_private() || !url.starts_with("http") {
             return;
         }
         let host = urlutil::host_of(&url);
+        let page_url = url.clone();
         let id = tab.ivars().id;
         let weak = objc2::rc::Weak::from(self);
         let js = r#"(() => { const l = [...document.querySelectorAll('link[rel~="icon"],link[rel="shortcut icon"],link[rel="apple-touch-icon"]')];
@@ -1141,6 +1143,10 @@ impl HushWindow {
             return pick ? pick.href : location.origin + '/favicon.ico'; })()"#;
         let block = RcBlock::new(move |res: *mut AnyObject, _err: *mut NSError| {
             let Some(href) = (unsafe { res.as_ref() }).and_then(|o| o.downcast_ref::<NSString>()).map(|s| s.to_string()) else { return };
+            // Page-chosen URL: only same-site https (or inline data:), never trackers or LAN hosts.
+            if !urlutil::favicon_allowed(&page_url, &href) {
+                return;
+            }
             let weak = weak.clone();
             crate::favicon::fetch(host.clone(), &href, move |img| {
                 let Some(w) = weak.load() else { return };

@@ -181,6 +181,21 @@ pub fn site_of(host: &str) -> String {
     labels[n - keep..].join(".")
 }
 
+/// May Hush itself fetch `icon_url` as the favicon of `page_url`? Only https (or an inline
+/// `data:` image) from a non-local host on the page's own registrable domain. Anything else
+/// would let a page make Hush contact third parties outside the content blocker.
+pub fn favicon_allowed(page_url: &str, icon_url: &str) -> bool {
+    if icon_url.starts_with("data:") {
+        return true;
+    }
+    let (Ok(page), Ok(icon)) = (Url::parse(page_url), Url::parse(icon_url)) else { return false };
+    if icon.scheme() != "https" {
+        return false;
+    }
+    let (Some(ph), Some(ih)) = (page.host_str(), icon.host_str()) else { return false };
+    !is_local_host(ih) && !is_local_host(ph) && site_of(ph).eq_ignore_ascii_case(&site_of(ih))
+}
+
 pub fn host_of(u: &str) -> String {
     Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
 }
@@ -188,6 +203,20 @@ pub fn host_of(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favicon_fetch_restrictions() {
+        let page = "https://www.example.com/a";
+        assert!(favicon_allowed(page, "https://www.example.com/favicon.ico"));
+        assert!(favicon_allowed(page, "https://static.example.com/i.png"));
+        assert!(favicon_allowed(page, "data:image/png;base64,AAAA"));
+        assert!(!favicon_allowed(page, "https://ads.tracker.net/px.gif?uid=1"));
+        assert!(!favicon_allowed(page, "http://www.example.com/favicon.ico"));
+        assert!(!favicon_allowed(page, "https://192.168.1.1/i.png"));
+        assert!(!favicon_allowed("https://192.168.1.1/", "https://192.168.1.1/i.png"));
+        assert!(!favicon_allowed(page, "https://localhost/i.png"));
+        assert!(!favicon_allowed(page, "https://example.com.evil.net/i.png"));
+    }
 
     #[test]
     fn input() {
