@@ -108,14 +108,24 @@ define_class!(
         fn did_finish(&self, _n: &NSNotification) {
             let mtm = self.mtm();
             init_shared(mtm);
-            if std::env::var("HUSH_NO_BLOCK").is_err() { crate::privacy::install(&user_content()); }
+            if std::env::var("HUSH_NO_BLOCK").is_err() {
+                crate::privacy::install(&user_content());
+                // Never keep the windows away for good if WebKit doesn't answer.
+                let give_up = RcBlock::new(|_t: std::ptr::NonNull<NSTimer>| crate::privacy::set_ready());
+                unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(30.0, false, &give_up) };
+            } else {
+                crate::privacy::set_ready();
+            }
             crate::ext::init(mtm);
             if !store::settings().imported_helium {
                 crate::import::run_first_time(mtm);
             }
-            restore_session(mtm);
-            let pending: Vec<String> = STATE.with(|s| { let mut s = s.borrow_mut(); s.launched = true; std::mem::take(&mut s.pending_urls) });
-            for u in pending { open_url_anywhere(mtm, &u); }
+            // Load the first pages only once the blocker is attached (lookup or compile is async).
+            crate::privacy::when_ready(move || {
+                restore_session(mtm);
+                let pending: Vec<String> = STATE.with(|s| { let mut s = s.borrow_mut(); s.launched = true; std::mem::take(&mut s.pending_urls) });
+                for u in pending { open_url_anywhere(mtm, &u); }
+            });
             start_timers(mtm);
             dev_script();
             let app = NSApplication::sharedApplication(mtm);
