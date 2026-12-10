@@ -182,6 +182,9 @@ define_class!(
         #[unsafe(method(makeDefaultBrowser:))]
         fn a_default(&self, _s: Option<&AnyObject>) { make_default_browser(); }
 
+        #[unsafe(method(restartHush:))]
+        fn a_restart(&self, _s: Option<&AnyObject>) { restart(self.mtm()); }
+
         #[unsafe(method(importHelium:))]
         fn a_import(&self, _s: Option<&AnyObject>) { crate::import::run_interactive(self.mtm()); }
 
@@ -845,6 +848,7 @@ fn build_main_menu(mtm: MainThreadMarker) {
     add(&app, mtm, "Hide Others", "hideOtherApplications:", "h", cmd_opt);
     add(&app, mtm, "Show All", "unhideAllApplications:", "", cmd);
     app.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&app, mtm, "Restart Hush", "restartHush:", "", cmd);
     add(&app, mtm, "Quit Hush", "terminate:", "q", cmd);
 
     let file = submenu(&main, mtm, "File");
@@ -941,6 +945,16 @@ pub fn overflow_menu(mtm: MainThreadMarker, _private: bool) -> Retained<NSMenu> 
 }
 
 // ---------------- system integration ----------------
+
+/// Quit normally (session saved, clear-on-quit honored), then reopen the app bundle,
+/// which picks up a newly installed build.
+fn restart(mtm: MainThreadMarker) {
+    let bundle = objc2_foundation::NSBundle::mainBundle().bundlePath().to_string();
+    let script = format!("while kill -0 {} 2>/dev/null; do sleep 0.2; done; open \"$0\"", std::process::id());
+    if std::process::Command::new("/bin/sh").args(["-c", &script, &bundle]).spawn().is_ok() {
+        NSApplication::sharedApplication(mtm).terminate(None);
+    }
+}
 
 fn make_default_browser() {
     let ws = NSWorkspace::sharedWorkspace();
