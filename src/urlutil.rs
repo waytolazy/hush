@@ -71,30 +71,32 @@ pub fn strip_tracking(u: &str) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") || url.query().is_none() {
         return None;
     }
-    let host = url.host_str().unwrap_or("").to_string();
-    let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-    let kept: Vec<&(String, String)> = pairs
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let on = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    // Filter the raw `&`-separated parts, so kept ones stay byte-for-byte as they were.
+    let query = url.query().unwrap_or("").to_string();
+    let parts: Vec<&str> = query.split('&').collect();
+    let kept: Vec<&str> = parts
         .iter()
-        .filter(|(k, _)| {
+        .copied()
+        .filter(|part| {
+            let Some((k, _)) = url::form_urlencoded::parse(part.as_bytes()).next() else { return true };
             let k = k.to_ascii_lowercase();
             if k.starts_with("utm_") {
                 return false;
             }
             // "si" is only a tracker on YouTube/Spotify share links.
             if k == "si" {
-                return !(host.ends_with("youtube.com") || host.ends_with("youtu.be") || host.ends_with("spotify.com"));
+                return !(on("youtube.com") || on("youtu.be") || on("spotify.com"));
             }
             !TRACKING_PARAMS.contains(&k.as_str())
         })
         .collect();
-    if kept.len() == pairs.len() {
+    if kept.len() == parts.len() {
         return None;
     }
-    if kept.is_empty() {
-        url.set_query(None);
-    } else {
-        url.query_pairs_mut().clear().extend_pairs(kept.iter().map(|(k, v)| (k, v)));
-    }
+    let kept = kept.join("&");
+    url.set_query((!kept.is_empty()).then_some(kept.as_str()));
     Some(url.to_string())
 }
 
@@ -112,14 +114,55 @@ pub fn https_upgrade(u: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// What to do with a main-frame http:// navigation (after tracking-param stripping).
+#[derive(Debug, PartialEq, Eq)]
+pub enum HttpNav {
+    /// Load it as is (https, local host, a host remembered as http-only, or HTTPS-Only off).
+    Keep,
+    /// Load this https:// URL instead.
+    Upgrade(String),
+    /// HTTPS-Only: show the warning page for this URL.
+    Warn,
+    /// The site bounced our upgrade back to http: remember the host as http-only and load it.
+    RememberHttp,
+}
+
+/// `may_upgrade`: the host isn't remembered as http-only. `last_upgrade`: the https URL this
+/// tab last upgraded to, used to spot a site redirecting the upgrade back to http.
+pub fn http_nav(url: &str, may_upgrade: bool, last_upgrade: Option<&str>, https_only: bool) -> HttpNav {
+    if !url.starts_with("http://") || is_local_host(&host_of(url)) || !may_upgrade {
+        return HttpNav::Keep;
+    }
+    let bounced = last_upgrade.is_some_and(|up| up.replacen("https://", "http://", 1) == url);
+    match (bounced, https_upgrade(url)) {
+        (false, Some(up)) => HttpNav::Upgrade(up),
+        _ if https_only => HttpNav::Warn,
+        (true, _) => HttpNav::RememberHttp,
+        _ => HttpNav::Keep,
+    }
+}
+
+/// A load failed. If it was the https URL we upgraded to, returns its http:// URL to fall back
+/// to (HTTPS-Only shows a warning for it instead of loading it).
+pub fn failed_upgrade(upgraded: Option<&str>, failing: &str) -> Option<String> {
+    upgraded.filter(|up| *up == failing).map(|up| up.replacen("https://", "http://", 1))
+}
+
+/// "Continue to HTTP site" (`hush://allow-http?u=<url>`): the URL to load, only if it is the
+/// one the tab's warning page warned about.
+pub fn allowed_http(nav: &str, warned: Option<&str>) -> Option<String> {
+    let want = Url::parse(nav).ok()?.query_pairs().find(|(k, _)| k == "u").map(|(_, v)| v.to_string())?;
+    (warned? == want).then_some(want)
+}
+
 pub fn is_local_host(host: &str) -> bool {
     if host == "localhost" || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
         return true;
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || v.octets()[0] == 100,
-            std::net::IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
+            std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || (v.octets()[0] == 100 && v.octets()[1] & 0xc0 == 64),
+            std::net::IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
         };
     }
     false
@@ -184,5 +227,132 @@ mod tests {
         assert!(https_upgrade("http://192.168.0.2/").is_none());
         assert!(https_upgrade("http://example.com:8080/").is_none());
         assert!(https_upgrade("https://example.com/").is_none());
+    }
+
+    #[test]
+    fn input_more() {
+        assert_eq!(input_to_url(""), NEWTAB);
+        assert_eq!(input_to_url("   "), NEWTAB);
+        assert_eq!(input_to_url("  example.com  "), "https://example.com");
+        assert_eq!(input_to_url("HTTPS://Example.com/A"), "HTTPS://Example.com/A");
+        assert_eq!(input_to_url("about:blank"), "about:blank");
+        assert_eq!(input_to_url("hush://newtab"), "hush://newtab");
+        assert_eq!(input_to_url("localhost"), "http://localhost");
+        assert_eq!(input_to_url("printer.local/status"), "http://printer.local/status");
+        assert_eq!(input_to_url("10.0.0.1:8080"), "http://10.0.0.1:8080");
+        assert_eq!(input_to_url("bbc.co.uk/news?x=1#top"), "https://bbc.co.uk/news?x=1#top");
+        assert_eq!(input_to_url("my-site.dev:8443"), "https://my-site.dev:8443");
+        // Not hosts: searched.
+        assert_eq!(input_to_url("example.com:abc"), "https://duckduckgo.com/?q=example.com%3Aabc");
+        assert_eq!(input_to_url("intranet"), "https://duckduckgo.com/?q=intranet");
+        assert_eq!(input_to_url("v1.2"), "https://duckduckgo.com/?q=v1.2");
+        assert_eq!(input_to_url(".com"), "https://duckduckgo.com/?q=.com");
+        assert_eq!(input_to_url("what is example.com"), "https://duckduckgo.com/?q=what+is+example.com");
+        assert_eq!(input_to_url("a&b=c"), "https://duckduckgo.com/?q=a%26b%3Dc");
+        assert_eq!(input_to_url("日本"), "https://duckduckgo.com/?q=%E6%97%A5%E6%9C%AC");
+    }
+
+    #[test]
+    fn display() {
+        assert_eq!(display_url("hush://newtab"), "");
+        assert_eq!(display_url("about:blank"), "");
+        assert_eq!(display_url("https://a.com/"), "https://a.com/");
+    }
+
+    #[test]
+    fn strip_more() {
+        // Case-insensitive names; order and other params kept; fragment kept.
+        assert_eq!(strip_tracking("https://a.com/p?UTM_Source=x&b=2&GCLID=1&a=1#f").unwrap(), "https://a.com/p?b=2&a=1#f");
+        // Kept params are left exactly as they were (no re-encoding, valueless flags stay valueless).
+        assert_eq!(strip_tracking("https://a.com/?q=a%20b+c&flag&path=%2Fx&fbclid=1").unwrap(), "https://a.com/?q=a%20b+c&flag&path=%2Fx");
+        assert_eq!(strip_tracking("http://a.com/?msclkid=1").unwrap(), "http://a.com/");
+        assert!(strip_tracking("https://a.com/").is_none());
+        assert!(strip_tracking("https://a.com/?").is_none());
+        assert!(strip_tracking("https://a.com/?utm=1&source=2").is_none());
+        assert!(strip_tracking("ftp://a.com/?utm_source=x").is_none());
+        assert!(strip_tracking("not a url").is_none());
+        // "si" only on YouTube/Spotify, including subdomains, not look-alike domains.
+        assert_eq!(strip_tracking("https://open.spotify.com/track/1?si=abc").unwrap(), "https://open.spotify.com/track/1");
+        assert_eq!(strip_tracking("https://www.youtube.com/watch?v=1&si=abc").unwrap(), "https://www.youtube.com/watch?v=1");
+        assert!(strip_tracking("https://notyoutube.com/?si=keep").is_none());
+    }
+
+    #[test]
+    fn local_hosts() {
+        for h in ["localhost", "nas.local", "router.lan", "db.internal", "pi.home.arpa", "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "100.127.255.255", "[::1]", "::1", "fd00::1", "[fe80::1]"] {
+            assert!(is_local_host(h), "{h}");
+        }
+        for h in ["example.com", "8.8.8.8", "100.1.2.3", "100.128.0.1", "172.32.0.1", "2001:db8::1", "local.example.com", "localhost.com"] {
+            assert!(!is_local_host(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn upgrade_more() {
+        assert_eq!(https_upgrade("http://example.com").unwrap(), "https://example.com/");
+        assert_eq!(https_upgrade("http://example.com/a?b=1#c").unwrap(), "https://example.com/a?b=1#c");
+        assert_eq!(https_upgrade("http://example.com:80/").unwrap(), "https://example.com/"); // default port is no port
+        assert!(https_upgrade("http://[::1]/").is_none());
+        assert!(https_upgrade("http://nas.local/").is_none());
+        assert!(https_upgrade("ftp://example.com/").is_none());
+        assert!(https_upgrade("garbage").is_none());
+    }
+
+    #[test]
+    fn http_navigation() {
+        use HttpNav::*;
+        let u = "http://example.com/";
+        // Fresh http link: upgrade, whether or not HTTPS-Only is on.
+        assert_eq!(http_nav(u, true, None, true), Upgrade("https://example.com/".into()));
+        assert_eq!(http_nav(u, true, Some("https://other.com/"), false), Upgrade("https://example.com/".into()));
+        // The site sent us back to http right after the upgrade.
+        assert_eq!(http_nav(u, true, Some("https://example.com/"), true), Warn);
+        assert_eq!(http_nav(u, true, Some("https://example.com/"), false), RememberHttp);
+        // Non-default port: can't upgrade.
+        assert_eq!(http_nav("http://example.com:8080/", true, None, true), Warn);
+        assert_eq!(http_nav("http://example.com:8080/", true, None, false), Keep);
+        // Host already known to be http-only (user continued / fallback).
+        assert_eq!(http_nav(u, false, None, true), Keep);
+        // Local hosts and non-http URLs are left alone.
+        assert_eq!(http_nav("http://localhost:3000/", true, None, true), Keep);
+        assert_eq!(http_nav("http://192.168.1.1/", true, None, true), Keep);
+        assert_eq!(http_nav("https://example.com/", true, None, true), Keep);
+        assert_eq!(http_nav("hush://newtab", true, None, true), Keep);
+    }
+
+    #[test]
+    fn upgrade_failure() {
+        assert_eq!(failed_upgrade(Some("https://a.com/x"), "https://a.com/x").unwrap(), "http://a.com/x");
+        assert!(failed_upgrade(Some("https://a.com/x"), "https://a.com/y").is_none());
+        assert!(failed_upgrade(None, "https://a.com/x").is_none());
+    }
+
+    #[test]
+    fn continue_to_http() {
+        let nav = "hush://allow-http?u=http%3A%2F%2Fa.com%2Fp%3Fq%3D1";
+        assert_eq!(allowed_http(nav, Some("http://a.com/p?q=1")).unwrap(), "http://a.com/p?q=1");
+        // Forged: a different URL than the one the warning page was for, or no warning at all.
+        assert!(allowed_http(nav, Some("http://b.com/")).is_none());
+        assert!(allowed_http(nav, None).is_none());
+        assert!(allowed_http("hush://allow-http", Some("http://a.com/")).is_none());
+    }
+
+    #[test]
+    fn site_more() {
+        assert_eq!(site_of("a.b.c.example.com"), "example.com");
+        assert_eq!(site_of("shop.example.com.au"), "example.com.au");
+        assert_eq!(site_of("x.ne.jp"), "x.ne.jp");
+        assert_eq!(site_of("localhost"), "localhost");
+        assert_eq!(site_of("www.example.com."), "example.com");
+        assert_eq!(site_of("::1"), "::1");
+    }
+
+    #[test]
+    fn hosts() {
+        assert_eq!(host_of("https://Mail.Google.com:443/x"), "mail.google.com");
+        assert_eq!(host_of("http://[::1]:8080/"), "[::1]");
+        assert_eq!(host_of("hush://newtab"), "newtab");
+        assert_eq!(host_of("about:blank"), "");
+        assert_eq!(host_of("nonsense"), "");
     }
 }

@@ -175,6 +175,11 @@ fn decrypt(enc: &[u8], key: &[u8; 16], strip_hash: bool) -> Option<String> {
     String::from_utf8(plain.to_vec()).ok()
 }
 
+/// Chromium's `expires_utc` (microseconds since 1601) as Unix seconds; None for session cookies.
+fn chrome_expiry(expires_utc: i64, has_expires: bool) -> Option<i64> {
+    (has_expires && expires_utc > 0).then(|| expires_utc / 1_000_000 - CHROME_EPOCH_OFFSET)
+}
+
 struct RawCookie {
     host: String,
     name: String,
@@ -215,7 +220,7 @@ fn read_cookies(profile: &Path) -> Result<Vec<RawCookie>, String> {
         } else {
             plain
         };
-        let expires = (has_exp != 0 && exp > 0).then(|| exp / 1_000_000 - CHROME_EPOCH_OFFSET);
+        let expires = chrome_expiry(exp, has_exp != 0);
         if expires.map(|e| e < now).unwrap_or(false) {
             continue;
         }
@@ -343,5 +348,65 @@ mod tests {
         if let Some(p) = super::source_profile() {
             assert!(p.join("Bookmarks").exists() || p.join("History").exists());
         }
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn v10(hex_ct: &str) -> Vec<u8> {
+        [b"v10".as_slice(), &hex(hex_ct)].concat()
+    }
+
+    #[test]
+    fn key() {
+        // Reference: python3 hashlib.pbkdf2_hmac('sha1', b'hunter2', b'saltysalt', 1003, 16)
+        assert_eq!(super::derive_key("hunter2").to_vec(), hex("d8c06cf75405c9b9211eb59a00dfbb16"));
+    }
+
+    #[test]
+    fn decrypt_cookie() {
+        // Ciphertexts from `openssl enc -aes-128-cbc` with that key and an IV of 16 spaces.
+        let key = super::derive_key("hunter2");
+        assert_eq!(super::decrypt(&v10("dfe1e8eab0ee5eebd9ef2f8ba57b077a"), &key, false).unwrap(), "session=abc123");
+        // DB version >= 24: the value is prefixed with a 32-byte SHA-256 of the host.
+        let hashed = v10("5da8a47d79377e2c19bd3316bb82e531a16840babaf7d1cac4234fd32bf1da2ee3e077a4d1aea331e4af67f9fb841aed");
+        assert_eq!(super::decrypt(&hashed, &key, true).unwrap(), "v=1");
+        assert_eq!(super::decrypt(&hashed, &key, false).unwrap(), format!("{}v=1", "h".repeat(32)));
+        // No v10 prefix, wrong key, truncated or empty input: None, no panic.
+        assert!(super::decrypt(&hex("dfe1e8eab0ee5eebd9ef2f8ba57b077a"), &key, false).is_none());
+        assert!(super::decrypt(&v10("dfe1e8eab0ee5eebd9ef2f8ba57b077a"), &super::derive_key("wrong"), false).is_none());
+        assert!(super::decrypt(&v10("dfe1e8eab0ee5eebd9ef"), &key, false).is_none());
+        assert!(super::decrypt(b"v10", &key, false).is_none());
+        assert!(super::decrypt(b"", &key, false).is_none());
+        // Short plaintext with strip_hash: returned as is rather than panicking.
+        assert_eq!(super::decrypt(&v10("dfe1e8eab0ee5eebd9ef2f8ba57b077a"), &key, true).unwrap(), "session=abc123");
+    }
+
+    #[test]
+    fn expiry() {
+        // 2024-01-01T00:00:00Z = 1704067200 Unix seconds.
+        assert_eq!(super::chrome_expiry((1_704_067_200 + super::CHROME_EPOCH_OFFSET) * 1_000_000, true), Some(1_704_067_200));
+        assert_eq!(super::chrome_expiry(13_350_000_000_000_000, false), None);
+        assert_eq!(super::chrome_expiry(0, true), None);
+    }
+
+    #[test]
+    fn bookmarks() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"type": "folder", "name": "Bar", "children": [
+            {"type": "url", "name": "A", "url": "https://a.com/"},
+            {"type": "url", "name": "JS", "url": "javascript:alert(1)"},
+            {"type": "url", "name": "Chrome", "url": "chrome://settings"},
+            {"type": "url", "name": "No url"},
+            {"type": "weird"},
+            {"type": "folder", "name": "Sub", "children": [{"type": "url", "name": "B", "url": "http://b.com/"}]},
+            {"type": "folder", "name": "Empty"}
+        ]}"#).unwrap();
+        let b = super::convert_node(&v).unwrap();
+        assert_eq!(b.name, "Bar");
+        let names: Vec<&str> = b.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["A", "Sub", "Empty"]);
+        assert_eq!(b.children[1].children[0].url.as_deref(), Some("http://b.com/"));
+        assert!(super::convert_node(&serde_json::json!({"name": "no type"})).is_none());
     }
 }
