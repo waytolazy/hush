@@ -7,22 +7,22 @@ use std::ptr::{self, NonNull};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSButton, NSControlStateValueOn, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPopover, NSPopoverBehavior,
-    NSViewController,
+    NSAutoresizingMaskOptions, NSButton, NSControlStateValueOn, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPopover, NSPopoverBehavior,
+    NSPopoverDelegate, NSView, NSViewController,
 };
 use objc2_foundation::NSRectEdge;
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSArray, NSDate, NSError, NSPoint, NSRect, NSSet, NSSize, NSString, NSURLRequest, NSUUID,
+    ns_string, MainThreadMarker, NSArray, NSDate, NSError, NSNotification, NSPoint, NSRect, NSSet, NSSize, NSString, NSURLRequest, NSUUID,
     NSURL,
 };
 use objc2_web_kit::{
     WKWebExtension, WKWebExtensionAction, WKWebExtensionContext, WKWebExtensionContextPermissionStatus,
     WKWebExtensionController, WKWebExtensionControllerConfiguration, WKWebExtensionControllerDelegate,
     WKWebExtensionMatchPattern, WKWebExtensionPermission, WKWebExtensionTab, WKWebExtensionTabChangedProperties,
-    WKWebExtensionTabConfiguration, WKWebExtensionWindow, WKWebExtensionWindowConfiguration, WKWebView,
+    WKUIDelegate, WKWebExtensionTabConfiguration, WKWebExtensionWindow, WKWebExtensionWindowConfiguration, WKWebView,
 };
 
 use crate::store;
@@ -279,10 +279,13 @@ pub fn config_for_url(url: &str) -> Option<Retained<objc2_web_kit::WKWebViewConf
 /// Dev: print the state of an extension's popup web view (or the open side-panel popover).
 pub fn debug_popup(id: &str, tab: &HushTab) {
     let Some(ctx) = find(id) else { return };
-    let panel = PANEL.with(|p| p.borrow().as_ref().and_then(|p| p.contentViewController()).map(|vc| vc.view()));
-    let panel = panel.and_then(|v| v.downcast::<WKWebView>().ok());
+    let panel = PANEL.with(|p| p.borrow().as_ref().and_then(|p| p.pop.contentViewController()).map(|vc| vc.view()));
+    let panel = panel.and_then(|v| v.subviews().firstObject()).and_then(|v| v.downcast::<WKWebView>().ok());
     let popup = || unsafe { ctx.actionForTab(Some(tab_obj(tab))).and_then(|a| a.popupWebView()) };
+    let in_panel = panel.is_some();
     let Some(wv) = panel.or_else(popup) else { eprintln!("hush: popup {id}: no web view"); return };
+    let closed: bool = unsafe { msg_send![&*wv, _isClosed] };
+    eprintln!("hush: popup {id}: in_panel={in_panel} closed={closed} frame={:?}", wv.frame().size);
     let id = id.to_string();
     let url = unsafe { wv.URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string());
     let loading = unsafe { wv.isLoading() };
@@ -292,7 +295,7 @@ pub fn debug_popup(id: &str, tab: &HushTab) {
         let e = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string());
         eprintln!("hush: popup {id}: url={url:?} loading={loading} js={r:?} err={e:?}");
     });
-    let js = "document.readyState + ' | ' + document.title + ' | ' + (document.body ? (document.body.innerText.slice(0, 200) || document.body.innerHTML.slice(0, 600)) : 'nobody') + ' | elements ' + document.querySelectorAll('*').length + ' | size ' + innerWidth + 'x' + innerHeight";
+    let js = "(() => { try { return String(document.readyState + ' | ' + document.title + ' | size ' + innerWidth + 'x' + innerHeight + ' | elements ' + document.querySelectorAll('*').length + ' | ' + (document.body ? (document.body.innerText.slice(0, 200) || document.body.innerHTML.slice(0, 600)) : 'nobody')); } catch (e) { return 'error ' + e; } })()";
     unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(js), Some(&block)) };
 }
 
@@ -378,44 +381,124 @@ pub fn perform_action(id: &str, tab: &HushTab) {
     }
 }
 
+/// The open side-panel popover, and the extension action whose popup web view it borrowed
+/// (if any). AppKit doesn't keep a shown popover alive by itself.
+struct Panel {
+    pop: Retained<NSPopover>,
+    action: Option<Retained<WKWebExtensionAction>>,
+    _ui: Option<Retained<PanelUIDelegate>>,
+}
+
+define_class!(
+    /// UI delegate for WebKit's popup web view while it sits in a side-panel popover. Forwards
+    /// everything to WebKit's own delegate except `webViewDidClose:`, so `window.close()` from the
+    /// page is ignored, as it is for a side-panel page in its own web view. (Phantom calls it as
+    /// soon as its "popup" port disconnects, which would tear down the panel right after it opens.)
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HushPanelUIDelegate"]
+    #[ivars = Option<Retained<ProtocolObject<dyn WKUIDelegate>>>]
+    struct PanelUIDelegate;
+
+    unsafe impl NSObjectProtocol for PanelUIDelegate {}
+    unsafe impl WKUIDelegate for PanelUIDelegate {}
+
+    impl PanelUIDelegate {
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to(&self, sel: Sel) -> objc2::runtime::Bool {
+            if sel == sel!(webViewDidClose:) {
+                return false.into();
+            }
+            let own: bool = unsafe { msg_send![super(self), respondsToSelector: sel] };
+            (own || self.ivars().as_ref().is_some_and(|d| d.respondsToSelector(sel))).into()
+        }
+
+        #[unsafe(method(forwardingTargetForSelector:))]
+        fn forward_target(&self, sel: Sel) -> *mut AnyObject {
+            match self.ivars() {
+                Some(d) if sel != sel!(webViewDidClose:) && d.respondsToSelector(sel) => Retained::as_ptr(d) as *mut AnyObject,
+                _ => ptr::null_mut(),
+            }
+        }
+    }
+);
+
+impl PanelUIDelegate {
+    fn wrap(web: &WKWebView, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(unsafe { web.UIDelegate() });
+        let d: Retained<Self> = unsafe { msg_send![super(this), init] };
+        unsafe { web.setUIDelegate(Some(ProtocolObject::from_ref(&*d))) };
+        d
+    }
+}
+
 thread_local! {
-    /// The open side-panel popover. AppKit doesn't keep a shown popover alive by itself.
-    static PANEL: RefCell<Option<Retained<NSPopover>>> = const { RefCell::new(None) };
+    static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
+}
+
+const PANEL_SIZE: NSSize = NSSize::new(375.0, 600.0);
+
+/// `side_panel.default_path` from a manifest, without a leading slash.
+fn side_panel_path_in(manifest: &str) -> Option<String> {
+    let m: serde_json::Value = serde_json::from_str(manifest).ok()?;
+    m.pointer("/side_panel/default_path")?.as_str().map(|p| p.trim_start_matches('/').to_string())
 }
 
 /// `side_panel.default_path` from an installed extension's manifest.
 fn side_panel_path(id: &str) -> Option<String> {
-    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(ext_dir().join(id).join("manifest.json")).ok()?).ok()?;
-    m.pointer("/side_panel/default_path")?.as_str().map(|p| p.trim_start_matches('/').to_string())
+    side_panel_path_in(&std::fs::read_to_string(ext_dir().join(id).join("manifest.json")).ok()?)
 }
 
-/// Shows an extension's side-panel page in a popover under its toolbar button.
+/// Shows an extension's side-panel page in a new web view in a popover under its toolbar button.
 fn show_side_panel(id: &str, ctx: &WKWebExtensionContext, path: &str) {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let Some(w) = crate::app::front_window() else { return };
-    let Some(button) = w.ivars().ext_buttons.borrow().iter().find(|(_, bid)| bid == id).map(|(b, _)| b.clone()) else { return };
     let Some(url) = NSURL::URLWithString_relativeToURL(&NSString::from_str(path), Some(&*unsafe { ctx.baseURL() })) else { return };
-    PANEL.with(|p| {
-        if let Some(old) = p.borrow_mut().take() {
-            old.close();
-        }
-    });
+    let Some(config) = (unsafe { ctx.webViewConfiguration() }) else { return };
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), PANEL_SIZE);
+    let web = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config) };
+    unsafe { web.setInspectable(std::env::var("HUSH_DEV_SCRIPT").is_ok()) };
+    if show_panel(id, &web, None) {
+        unsafe { web.loadRequest(&NSURLRequest::requestWithURL(&url)) };
+    }
+}
+
+/// Puts `web` in a fixed-size popover under the extension's toolbar button. `action` is set when
+/// `web` is WebKit's own popup web view: it is closed through WebKit when the popover closes.
+/// Returns false (showing nothing) if the extension has no toolbar button in the front window.
+fn show_panel(id: &str, web: &WKWebView, action: Option<&WKWebExtensionAction>) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(w) = crate::app::front_window() else { return false };
+    let Some(button) = w.ivars().ext_buttons.borrow().iter().find(|(_, bid)| bid == id).map(|(b, _)| b.clone()) else { return false };
+    if let Some(old) = PANEL.with(|p| p.borrow_mut().take()) {
+        old.pop.close();
+        if let Some(a) = old.action { unsafe { a.closePopup() } };
+    }
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), PANEL_SIZE);
     unsafe {
-        let Some(config) = ctx.webViewConfiguration() else { return };
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(375.0, 600.0));
-        let web = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
-        web.setInspectable(std::env::var("HUSH_DEV_SCRIPT").is_ok());
-        web.loadRequest(&NSURLRequest::requestWithURL(&url));
+        // WebKit sizes its popup web view to the page's content; a side-panel page has none.
+        let wv: &AnyObject = web.as_ref();
+        if msg_send![wv, respondsToSelector: sel!(_setSizeToContentAutoSizeMaximumSize:)] {
+            let _: () = msg_send![wv, _setSizeToContentAutoSizeMaximumSize: NSSize::new(0.0, 0.0)];
+        }
+        let ui = action.map(|_| PanelUIDelegate::wrap(web, mtm));
+        let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        web.removeFromSuperview();
+        web.setTranslatesAutoresizingMaskIntoConstraints(true);
+        web.setFrame(frame);
+        web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        container.addSubview(web);
         let vc = NSViewController::new(mtm);
-        vc.setView(&web);
+        vc.setView(&container);
         let pop = NSPopover::new(mtm);
         pop.setContentViewController(Some(&vc));
-        pop.setContentSize(frame.size);
+        pop.setContentSize(PANEL_SIZE);
         pop.setBehavior(NSPopoverBehavior::Transient);
         pop.setAppearance(objc2_app_kit::NSAppearance::appearanceNamed(objc2_app_kit::NSAppearanceNameDarkAqua).as_deref());
+        DELEGATE.with(|d| if let Some(d) = d.get() { pop.setDelegate(Some(ProtocolObject::from_ref(&**d))) });
         pop.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MaxY);
-        PANEL.with(|p| *p.borrow_mut() = Some(pop));
+        PANEL.with(|p| *p.borrow_mut() = Some(Panel { pop, action: action.map(|a| a.retain()), _ui: ui }));
     }
+    true
 }
 
 // ---------------- tab/window events ----------------
@@ -676,14 +759,14 @@ define_class!(
             if std::env::var("HUSH_DEV_SCRIPT").is_ok() { eprintln!("hush: present popup for {id:?}"); }
             // A side-panel page as the popup (see the shim's sidePanel stub) fills its window
             // instead of having a size, so WebKit's fit-to-content popover shrinks to nothing.
-            // Show it in a fixed-size popover instead.
+            // Move WebKit's popup web view (already loading the page) into a fixed-size popover.
             if let Some((id, path)) = id.as_ref().and_then(|id| side_panel_path(id).map(|p| (id, p))) {
-                let page = unsafe { action.popupWebView() }.and_then(|wv| unsafe { wv.URL() }).and_then(|u| u.absoluteString());
-                if page.is_some_and(|u| u.to_string().ends_with(&path)) {
-                    unsafe { action.closePopup() };
-                    show_side_panel(id, x, &path);
-                    done.call((ptr::null_mut(),));
-                    return;
+                if let Some(wv) = unsafe { action.popupWebView() } {
+                    let page = unsafe { wv.URL() }.and_then(|u| u.absoluteString());
+                    if page.is_some_and(|u| u.to_string().ends_with(&path)) && show_panel(id, &wv, Some(action)) {
+                        done.call((ptr::null_mut(),));
+                        return;
+                    }
                 }
             }
             let w = crate::app::front_window();
@@ -697,6 +780,22 @@ define_class!(
                 }
             }
             done.call((ptr::null_mut(),));
+        }
+    }
+
+    unsafe impl NSPopoverDelegate for ExtDelegate {
+        /// Side-panel popover closed: let WebKit close the popup whose web view it showed.
+        #[unsafe(method(popoverDidClose:))]
+        fn popover_did_close(&self, n: &NSNotification) {
+            let closed = PANEL.with(|p| {
+                let mut p = p.borrow_mut();
+                let ours = p.as_ref().is_some_and(|x| n.object().is_some_and(|o| ptr::eq(&*o as *const AnyObject as *const NSPopover, &*x.pop)));
+                if ours { p.take() } else { None }
+            });
+            if std::env::var("HUSH_DEV_SCRIPT").is_ok() { eprintln!("hush: side panel closed (ours={})", closed.is_some()); }
+            if let Some(a) = closed.and_then(|x| x.action) {
+                unsafe { a.closePopup() };
+            }
         }
     }
 );
