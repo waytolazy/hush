@@ -24,14 +24,15 @@ fn helium_root() -> PathBuf {
 pub fn source_profile() -> Option<PathBuf> {
     let root = helium_root();
     let state: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("Local State")).ok()?).ok()?;
-    let cache = state["profile"]["info_cache"].as_object()?;
-    let dir = cache
-        .iter()
-        .find(|(_, v)| v["name"].as_str() == Some(SOURCE_PROFILE))
-        .map(|(k, _)| k.clone())
-        .or_else(|| cache.keys().next().cloned())?;
+    let dir = profile_dir_named(state["profile"]["info_cache"].as_object()?, SOURCE_PROFILE)?;
     let p = root.join(dir);
     p.exists().then_some(p)
+}
+
+/// Folder name (e.g. "Default", "Profile 1") of the profile with this display name. No fallback:
+/// importing another profile than the one the confirm dialog names would be wrong.
+fn profile_dir_named(info_cache: &serde_json::Map<String, serde_json::Value>, name: &str) -> Option<String> {
+    info_cache.iter().find(|(_, v)| v["name"].as_str() == Some(name)).map(|(k, _)| k.clone())
 }
 
 fn open_ro(path: &Path) -> Option<Connection> {
@@ -415,6 +416,17 @@ mod tests {
         assert_eq!(super::chrome_expiry((1_704_067_200 + super::CHROME_EPOCH_OFFSET) * 1_000_000, true), Some(1_704_067_200));
         assert_eq!(super::chrome_expiry(13_350_000_000_000_000, false), None);
         assert_eq!(super::chrome_expiry(0, true), None);
+    }
+
+    #[test]
+    fn profile_by_name() {
+        let state: serde_json::Value = serde_json::from_str(r#"{"profile": {"info_cache": {
+            "Default": {"name": "Person 1"}, "Profile 1": {"name": "Brady Main"}, "Profile 2": {"name": "Work"}}}}"#).unwrap();
+        let cache = state["profile"]["info_cache"].as_object().unwrap();
+        assert_eq!(super::profile_dir_named(cache, "Brady Main").as_deref(), Some("Profile 1"));
+        // Renamed or missing: None, not the first profile in the list.
+        assert_eq!(super::profile_dir_named(cache, "Brady"), None);
+        assert_eq!(super::profile_dir_named(cache, "Default"), None);
     }
 
     #[test]
