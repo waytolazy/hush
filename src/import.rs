@@ -141,6 +141,11 @@ pub const KNOWN_BAD: &[&str] = &[
     "nngceckbapebfimnlniiiahkandclblb", "bfnaelmomeimhlpmgjnjophhpkkoljpa", "iabnclnclchijjckhdljmocghgmgnnii",
 ];
 
+/// Sort key for a Chromium version folder name such as "10.0.0_0": numeric parts, so "10" > "9".
+fn version_key(name: &str) -> Vec<u64> {
+    name.split(['.', '_']).map(|p| p.parse().unwrap_or(0)).collect()
+}
+
 pub fn import_extensions(profile: &Path) -> Vec<String> {
     let mut names = vec![];
     let Ok(rd) = std::fs::read_dir(profile.join("Extensions")) else { return names };
@@ -150,7 +155,7 @@ pub fn import_extensions(profile: &Path) -> Vec<String> {
             continue;
         }
         // newest version folder
-        let Some(ver) = std::fs::read_dir(e.path()).ok().and_then(|v| v.flatten().filter(|x| x.path().join("manifest.json").exists()).max_by_key(|x| x.file_name())) else { continue };
+        let Some(ver) = std::fs::read_dir(e.path()).ok().and_then(|v| v.flatten().filter(|x| x.path().join("manifest.json").exists()).max_by_key(|x| version_key(&x.file_name().to_string_lossy()))) else { continue };
         let dst = crate::ext::ext_dir().join(&id);
         if dst.exists() {
             continue;
@@ -410,6 +415,16 @@ mod tests {
         assert_eq!(super::chrome_expiry((1_704_067_200 + super::CHROME_EPOCH_OFFSET) * 1_000_000, true), Some(1_704_067_200));
         assert_eq!(super::chrome_expiry(13_350_000_000_000_000, false), None);
         assert_eq!(super::chrome_expiry(0, true), None);
+    }
+
+    #[test]
+    fn newest_version_folder() {
+        let newest = |names: &[&'static str]| names.iter().copied().max_by_key(|n| super::version_key(n));
+        assert_eq!(newest(&["9.1.0_0", "10.0.0_0"]), Some("10.0.0_0"));
+        assert_eq!(newest(&["10.0.0_0", "9.1.0_0"]), Some("10.0.0_0"));
+        assert_eq!(newest(&["1.2.3_0", "1.2.3_1"]), Some("1.2.3_1"));
+        assert_eq!(newest(&["1.10_0", "1.9_0"]), Some("1.10_0"));
+        assert_eq!(newest(&["2.0_0", "junk"]), Some("2.0_0"));
     }
 
     #[test]
