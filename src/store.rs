@@ -23,17 +23,56 @@ pub fn profile_dir() -> PathBuf {
 }
 
 fn load<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
-    std::fs::read(profile_dir().join(name))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    load_from(&profile_dir(), name)
+}
+
+/// Missing file: default. Existing but unparsable file: moved aside to `<name>.bad` (so the
+/// next save can't overwrite it) and logged, then default.
+fn load_from<T: for<'de> Deserialize<'de> + Default>(dir: &std::path::Path, name: &str) -> T {
+    let path = dir.join(name);
+    let Ok(bytes) = std::fs::read(&path) else { return T::default() };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            let bad = dir.join(format!("{name}.bad"));
+            eprintln!("hush: {} unreadable ({e}); moved to {}", path.display(), bad.display());
+            std::fs::rename(&path, &bad).ok();
+            T::default()
+        }
+    }
+}
+
+/// Like `load_from` for settings, but keeps identity-critical fields (store IDs, import flags,
+/// disabled extensions) from a damaged file when they are individually still readable.
+fn load_settings_from(dir: &std::path::Path) -> Settings {
+    let path = dir.join("settings.json");
+    let raw = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let mut s: Settings = load_from(dir, "settings.json");
+    if let Some(v) = raw {
+        // Only reached with a damaged file if the strict parse failed (file was moved aside).
+        if !path.exists() {
+            let field = |k: &str| v.get(k).cloned();
+            let d = Settings::default();
+            s.extension_store_id = field("extension_store_id").and_then(|x| serde_json::from_value(x).ok()).unwrap_or(d.extension_store_id);
+            s.data_store_id = field("data_store_id").and_then(|x| serde_json::from_value(x).ok()).unwrap_or(d.data_store_id);
+            s.imported_helium = field("imported_helium").and_then(|x| x.as_bool()).unwrap_or(d.imported_helium);
+            s.extensions_imported = field("extensions_imported").and_then(|x| x.as_bool()).unwrap_or(d.extensions_imported);
+            s.disabled_extensions = field("disabled_extensions").and_then(|x| serde_json::from_value(x).ok()).unwrap_or(d.disabled_extensions);
+        }
+    }
+    s
 }
 
 fn save<T: Serialize>(name: &str, v: &T) {
     let path = profile_dir().join(name);
     let tmp = path.with_extension("tmp");
     if let Ok(b) = serde_json::to_vec_pretty(v) {
-        if std::fs::write(&tmp, b).is_ok() {
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&b)?;
+            f.sync_all()
+        });
+        if written.is_ok() {
             std::fs::rename(tmp, path).ok();
         }
     }
@@ -92,7 +131,7 @@ pub struct Session {
     pub active: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
     #[serde(default)]
     pub imported_helium: bool,
@@ -129,6 +168,26 @@ fn yes() -> bool {
     true
 }
 
+/// Must match the serde field defaults above.
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            imported_helium: false,
+            extensions_imported: false,
+            data_store_id: None,
+            extension_store_id: None,
+            show_bookmarks_bar: true,
+            blocker_allowlist: Vec::new(),
+            disabled_extensions: Vec::new(),
+            allow_webrtc: false,
+            clear_on_quit: false,
+            keep_site_data: Vec::new(),
+            https_only: true,
+            block_google_ads: true,
+        }
+    }
+}
+
 thread_local! {
     static BOOKMARKS: RefCell<Option<Bookmark>> = const { RefCell::new(None) };
     static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
@@ -156,13 +215,7 @@ pub fn set_bookmarks(root: Bookmark) {
 
 pub fn settings() -> Settings {
     SETTINGS.with(|s| s.borrow_mut().get_or_insert_with(|| {
-        let mut s: Settings = load("settings.json");
-        if std::fs::metadata(profile_dir().join("settings.json")).is_err() {
-            s.show_bookmarks_bar = true;
-            s.https_only = true;
-            s.block_google_ads = true;
-        }
-        s
+        load_settings_from(&profile_dir())
     }).clone())
 }
 
@@ -305,4 +358,60 @@ fn strip_scheme(u: &str) -> String {
 
 pub fn clear_history() {
     with_history(|c| c.execute("DELETE FROM history", []).ok());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hush-store-test-{n}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn default_settings_are_private() {
+        let s = Settings::default();
+        assert!(s.https_only && s.block_google_ads && s.show_bookmarks_bar);
+        let from_json: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_json.https_only, s.https_only);
+    }
+
+    #[test]
+    fn zero_length_file_is_quarantined_with_private_defaults() {
+        let d = tmpdir("zero");
+        std::fs::write(d.join("settings.json"), b"").unwrap();
+        let s = load_settings_from(&d);
+        assert!(s.https_only && s.block_google_ads);
+        assert!(d.join("settings.json.bad").exists());
+        assert!(!d.join("settings.json").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn wrong_typed_field_keeps_store_id_and_disabled_list() {
+        let d = tmpdir("type");
+        std::fs::write(
+            d.join("settings.json"),
+            br#"{"extension_store_id":"ABC","disabled_extensions":["x"],"imported_helium":true,"blocker_allowlist":null}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&d);
+        assert_eq!(s.extension_store_id.as_deref(), Some("ABC"));
+        assert_eq!(s.disabled_extensions, vec!["x".to_string()]);
+        assert!(s.imported_helium && s.https_only);
+        assert!(d.join("settings.json.bad").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_without_bad_file() {
+        let d = tmpdir("missing");
+        let s = load_settings_from(&d);
+        assert!(s.https_only);
+        assert!(!d.join("settings.json.bad").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
 }
