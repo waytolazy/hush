@@ -72,11 +72,32 @@ pub fn import_bookmarks(profile: &Path) -> usize {
             root.children.push(b);
         }
     }
-    if !other.is_empty() {
-        root.children.push(Bookmark { name: "Other Bookmarks".into(), url: None, children: other });
-    }
+    merge_other(&mut root, other);
     store::set_bookmarks(root);
     count
+}
+
+const OTHER_FOLDER: &str = "Other Bookmarks";
+
+/// Put Helium's "Other" bookmarks into one top-level folder, skipping ones already there,
+/// so importing again doesn't add a second copy.
+fn merge_other(root: &mut Bookmark, other: Vec<Bookmark>) {
+    if other.is_empty() {
+        return;
+    }
+    let idx = match root.children.iter().position(|x| x.url.is_none() && x.name == OTHER_FOLDER) {
+        Some(i) => i,
+        None => {
+            root.children.push(Bookmark { name: OTHER_FOLDER.into(), url: None, children: vec![] });
+            root.children.len() - 1
+        }
+    };
+    let folder = &mut root.children[idx];
+    for b in other {
+        if !folder.children.iter().any(|x| x.name == b.name && x.url == b.url) {
+            folder.children.push(b);
+        }
+    }
 }
 
 // ---------------- history ----------------
@@ -389,6 +410,28 @@ mod tests {
         assert_eq!(super::chrome_expiry((1_704_067_200 + super::CHROME_EPOCH_OFFSET) * 1_000_000, true), Some(1_704_067_200));
         assert_eq!(super::chrome_expiry(13_350_000_000_000_000, false), None);
         assert_eq!(super::chrome_expiry(0, true), None);
+    }
+
+    #[test]
+    fn other_bookmarks_no_duplicates() {
+        let bm = |n: &str, u: &str| super::Bookmark { name: n.into(), url: Some(u.into()), children: vec![] };
+        let mut root = super::Bookmark { name: String::new(), url: None, children: vec![bm("Bar", "https://bar.com/")] };
+        let other = || vec![bm("A", "https://a.com/"), bm("B", "https://b.com/")];
+        super::merge_other(&mut root, other());
+        super::merge_other(&mut root, other());
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[1].name, "Other Bookmarks");
+        assert_eq!(root.children[1].children.len(), 2);
+        // A later import with a new bookmark adds only that one.
+        let mut more = other();
+        more.push(bm("C", "https://c.com/"));
+        super::merge_other(&mut root, more);
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[1].children.len(), 3);
+        // Nothing in Other: no folder created.
+        let mut empty = super::Bookmark { name: String::new(), url: None, children: vec![] };
+        super::merge_other(&mut empty, vec![]);
+        assert!(empty.children.is_empty());
     }
 
     #[test]
