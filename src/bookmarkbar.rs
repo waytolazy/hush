@@ -85,7 +85,7 @@ define_class!(
 
         #[unsafe(method(bmOpenAll:))]
         fn bm_open_all(&self, item: &NSMenuItem) {
-            let path = decode_path(item.tag());
+            let Some(path) = item_path(item) else { return };
             if let (Some(w), Some(b)) = (self.owner(), get(&store::bookmarks(), &path)) {
                 let mut flat = vec![];
                 b.flatten(&mut flat);
@@ -97,7 +97,7 @@ define_class!(
 
         #[unsafe(method(bmDelete:))]
         fn bm_delete(&self, item: &NSMenuItem) {
-            let path = decode_path(item.tag());
+            let Some(path) = item_path(item) else { return };
             let mut root = store::bookmarks();
             if remove(&mut root, &path) {
                 store::set_bookmarks(root);
@@ -107,18 +107,18 @@ define_class!(
     }
 );
 
-fn encode_path(p: &[usize]) -> isize {
-    // up to 4 levels, 15 bits each would overflow; use 4 x 12 bits
-    let mut v: isize = p.len() as isize;
-    for (i, x) in p.iter().take(4).enumerate() {
-        v |= ((*x as isize) & 0xfff) << (4 + i * 12);
-    }
-    v
+/// Menu item payload for a bookmark path, e.g. "1/4/0". Any depth, any index.
+fn path_payload(p: &[usize]) -> String {
+    p.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("/")
 }
 
-fn decode_path(v: isize) -> Vec<usize> {
-    let n = (v & 0xf) as usize;
-    (0..n).map(|i| ((v >> (4 + i * 12)) & 0xfff) as usize).collect()
+fn payload_path(s: &str) -> Option<Vec<usize>> {
+    s.split('/').map(|x| x.parse().ok()).collect()
+}
+
+fn item_path(item: &NSMenuItem) -> Option<Vec<usize>> {
+    let obj = item.representedObject()?;
+    payload_path(&obj.downcast::<NSString>().ok()?.to_string())
 }
 
 pub fn get<'a>(root: &'a Bookmark, path: &[usize]) -> Option<&'a Bookmark> {
@@ -261,12 +261,12 @@ impl BookmarkBar {
         if right {
             let menu = NSMenu::new(mtm);
             if let Some(u) = &b.url {
-                self.item(&menu, "Open in New Tab", sel!(bmOpenTab:), Some(u), 0);
+                self.item(&menu, "Open in New Tab", sel!(bmOpenTab:), Some(u));
             } else {
-                self.item(&menu, "Open All in Tabs", sel!(bmOpenAll:), None, encode_path(&path));
+                self.item(&menu, "Open All in Tabs", sel!(bmOpenAll:), Some(&path_payload(&path)));
             }
             menu.addItem(&NSMenuItem::separatorItem(mtm));
-            self.item(&menu, "Delete", sel!(bmDelete:), None, encode_path(&path));
+            self.item(&menu, "Delete", sel!(bmDelete:), Some(&path_payload(&path)));
             NSMenu::popUpContextMenu_withEvent_forView(&menu, e, self);
             return;
         }
@@ -287,17 +287,16 @@ impl BookmarkBar {
         menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(r.origin.x, r.origin.y + r.size.height + 4.0), Some(self));
     }
 
-    fn item(&self, menu: &NSMenu, title: &str, action: objc2::runtime::Sel, url: Option<&str>, tag: isize) -> Retained<NSMenuItem> {
+    fn item(&self, menu: &NSMenu, title: &str, action: objc2::runtime::Sel, payload: Option<&str>) -> Retained<NSMenuItem> {
         let mtm = self.mtm();
         let it = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), Some(action), &NSString::new())
         };
         unsafe { it.setTarget(Some(self)) };
-        if let Some(u) = url {
-            let s = NSString::from_str(u);
+        if let Some(p) = payload {
+            let s = NSString::from_str(p);
             unsafe { it.setRepresentedObject(Some(&*s as &AnyObject)) };
         }
-        it.setTag(tag);
         menu.addItem(&it);
         it
     }
@@ -313,7 +312,7 @@ impl BookmarkBar {
         }
         if folder.children.iter().any(|b| !b.is_folder()) {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
-            self.item(&menu, "Open All in Tabs", sel!(bmOpenAll:), None, encode_path(path));
+            self.item(&menu, "Open All in Tabs", sel!(bmOpenAll:), Some(&path_payload(path)));
         }
         menu
     }
@@ -323,7 +322,7 @@ impl BookmarkBar {
         let title: String = title.chars().take(60).collect();
         match &b.url {
             Some(u) => {
-                let it = self.item(menu, &title, sel!(bmOpen:), Some(u), 0);
+                let it = self.item(menu, &title, sel!(bmOpen:), Some(u));
                 let icon = crate::favicon::cached(&crate::urlutil::host_of(u)).or_else(|| ui::symbol("globe", 12.0, c::TEXT_DIM));
                 if let Some(img) = icon {
                     img.setSize(NSSize::new(16.0, 16.0));
@@ -331,7 +330,7 @@ impl BookmarkBar {
                 }
             }
             None => {
-                let it = self.item(menu, &title, sel!(bmOpenAll:), None, encode_path(&path));
+                let it = self.item(menu, &title, sel!(bmOpenAll:), Some(&path_payload(&path)));
                 unsafe { it.setAction(None) };
                 it.setSubmenu(Some(&self.folder_menu(b, &path)));
                 if let Some(img) = ui::symbol("folder", 12.0, c::ICON) { it.setImage(Some(&img)); }
@@ -389,3 +388,17 @@ fn label(b: &Bookmark) -> String {
 
 #[allow(dead_code)]
 fn _v(_: &NSView) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_round_trip_any_depth() {
+        for p in [vec![3], vec![1, 2, 3, 4], vec![1, 2, 3, 4, 5], vec![0; 18], vec![5000, 2]] {
+            assert_eq!(payload_path(&path_payload(&p)), Some(p));
+        }
+        assert_eq!(payload_path(""), None);
+        assert_eq!(payload_path("1/x"), None);
+    }
+}
