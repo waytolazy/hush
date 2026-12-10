@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::store;
 
 /// Bump when the bundled lists or the converter change.
-const LIST_VERSION: u32 = 3;
+const LIST_VERSION: u32 = 4;
 const CHUNK: usize = 4000;
 
 thread_local! {
@@ -277,6 +277,7 @@ fn domains(list: &str) -> Option<(Vec<String>, Vec<String>)> {
     Some((inc, exc))
 }
 
+#[derive(Default)]
 struct Converted {
     net: Vec<Value>,
     net_exc: Vec<Value>,
@@ -307,11 +308,16 @@ fn convert(text: &str, out: &mut Converted) {
         }
         let (pat, opts) = match body.rfind('$') {
             Some(i) if body[i + 1..].chars().all(|c| c.is_ascii_alphanumeric() || "~=|,-._".contains(c)) => (&body[..i], &body[i + 1..]),
+            // Options we can't parse (`$domain=example.*`, `$csp=…`): skip, don't match them literally.
+            Some(i) if body[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '~') => continue,
             _ => (body, ""),
         };
         let mut trigger = serde_json::Map::new();
         let mut types: Vec<&str> = vec![];
+        // Whole-site exception: `$document` turns off all blocking, `$elemhide` only cosmetic.
         let mut doc_exception = false;
+        let mut hide_exception = false;
+        let mut generic_hide = false;
         let mut skip = false;
         for o in opts.split(',').filter(|o| !o.is_empty()) {
             match o {
@@ -331,7 +337,9 @@ fn convert(text: &str, out: &mut Converted) {
                 "match-case" => { trigger.insert("url-filter-is-case-sensitive".into(), json!(true)); }
                 "important" | "all" => {}
                 "document" | "doc" if exception => doc_exception = true,
-                "elemhide" | "ehide" | "generichide" | "ghide" if exception => doc_exception = true,
+                "elemhide" | "ehide" if exception => hide_exception = true,
+                // Generic cosmetic filters aren't applied (see build_lists), so nothing to undo.
+                "generichide" | "ghide" if exception => generic_hide = true,
                 _ if o.starts_with("domain=") => match domains(&o[7..]) {
                     Some((inc, exc)) => {
                         if !inc.is_empty() { trigger.insert("if-domain".into(), json!(inc)); }
@@ -342,15 +350,17 @@ fn convert(text: &str, out: &mut Converted) {
                 _ => skip = true,
             }
         }
-        if skip {
+        if skip || (generic_hide && !doc_exception && !hide_exception) {
             continue;
         }
-        if exception && doc_exception {
+        if exception && (doc_exception || hide_exception) {
             // Whole-site exception (e.g. @@||site.com^$document): turn blocking off on that site.
             if let Some(host) = pat.strip_prefix("||").map(|r| r.trim_end_matches(['^', '/'])) {
                 if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
                     let r = json!({"trigger": {"url-filter": ".*", "if-domain": [format!("*{host}")]}, "action": {"type": "ignore-previous-rules"}});
-                    out.net_exc.push(r.clone());
+                    if doc_exception {
+                        out.net_exc.push(r.clone());
+                    }
                     out.css_exc.push(r);
                 }
             }
@@ -657,5 +667,146 @@ mod tests {
             eprintln!("{n}: {} rules", r.len());
             assert!(r.len() < 150_000);
         }
+    }
+
+    fn conv(text: &str) -> Converted {
+        let mut c = Converted::default();
+        convert(text, &mut c);
+        c
+    }
+
+    fn re(rule: &Value) -> regex_lite::Regex {
+        regex_lite::Regex::new(rule["trigger"]["url-filter"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn domain_anchor() {
+        let c = conv("||ads.example.com^");
+        assert_eq!(c.net.len(), 1);
+        assert_eq!(c.net[0]["action"]["type"], "block");
+        let r = re(&c.net[0]);
+        assert!(r.is_match("https://ads.example.com/x.js"));
+        assert!(r.is_match("https://cdn.ads.example.com/x.js"));
+        assert!(r.is_match("http://ads.example.com:8080/"));
+        assert!(!r.is_match("https://badads.example.com/"));
+        assert!(!r.is_match("https://ads.example.com.evil.net/"));
+        assert!(!r.is_match("https://example.com/?u=ads.example.com/"));
+    }
+
+    #[test]
+    fn exceptions() {
+        let c = conv("||ads.example.com^\n@@||ads.example.com/ok.js$script");
+        assert_eq!(c.net.len(), 1);
+        assert_eq!(c.net_exc.len(), 1);
+        let e = &c.net_exc[0];
+        assert_eq!(e["action"]["type"], "ignore-previous-rules");
+        assert_eq!(e["trigger"]["resource-type"], json!(["script"]));
+        assert!(re(e).is_match("https://ads.example.com/ok.js"));
+    }
+
+    #[test]
+    fn site_exceptions() {
+        // $document: no blocking at all on the site.
+        let c = conv("@@||shop.example^$document");
+        assert_eq!(c.net_exc.len(), 1);
+        assert_eq!(c.css_exc.len(), 1);
+        assert_eq!(c.net_exc[0]["trigger"]["if-domain"], json!(["*shop.example"]));
+        // $elemhide: only cosmetic filtering is turned off; network blocking stays.
+        let c = conv("@@||news.example^$elemhide");
+        assert!(c.net_exc.is_empty());
+        assert_eq!(c.css_exc.len(), 1);
+        // $generichide: generic cosmetics aren't applied anyway; must not unblock anything.
+        let c = conv("@@||accounts.google.com^$generichide\n@@://localhost:$generichide");
+        assert!(c.net_exc.is_empty() && c.css_exc.is_empty() && c.net.is_empty());
+    }
+
+    #[test]
+    fn options() {
+        let c = conv("||t.example^$third-party\n||f.example^$~third-party\n/adframe.$subdocument,xmlhttprequest\n||x.example^$domain=a.com|b.com\n||y.example^$domain=~a.com\n||z.example^$match-case,image");
+        let t: Vec<&Value> = c.net.iter().map(|r| &r["trigger"]).collect();
+        assert_eq!(t.len(), 6);
+        assert_eq!(t[0]["load-type"], json!(["third-party"]));
+        assert_eq!(t[1]["load-type"], json!(["first-party"]));
+        assert_eq!(t[2]["resource-type"], json!(["document", "fetch"]));
+        assert_eq!(t[3]["if-domain"], json!(["*a.com", "*b.com"]));
+        assert!(t[3].get("unless-domain").is_none());
+        assert_eq!(t[4]["unless-domain"], json!(["*a.com"]));
+        assert_eq!(t[5]["url-filter-is-case-sensitive"], json!(true));
+        assert_eq!(t[5]["resource-type"], json!(["image"]));
+    }
+
+    #[test]
+    fn unsupported_skipped() {
+        // Unknown options, mixed include/exclude domains, wildcard domains, raw regexes, too-generic
+        // patterns and non-ASCII are dropped rather than converted wrongly.
+        let c = conv("||a.example^$redirect=noop.js\n||b.example^$domain=a.com|~b.a.com\n||c.example^$domain=*.com\n/ads[0-9]+/\nad\n||ünï.example^\n||d.example^$~script");
+        assert!(c.net.is_empty() && c.net_exc.is_empty(), "{:?}", c.net);
+    }
+
+    #[test]
+    fn cosmetic() {
+        let c = conv("##.ad-banner\nexample.com,foo.org##.sponsored\n~example.com##.promo\nexample.com#@#.ad-banner\nexample.com##div:has-text(Ad)\nexample.com#?#.x:-abp-has(.y)\nexample.com##+js(nobab)\nexample.com##.a:has(.b)\nexample.com##");
+        assert_eq!(c.css_generic, vec![".ad-banner".to_string()]);
+        assert_eq!(c.css_specific.len(), 2);
+        let s = &c.css_specific[0];
+        assert_eq!(s["action"], json!({"type": "css-display-none", "selector": ".sponsored"}));
+        assert_eq!(s["trigger"]["if-domain"], json!(["*example.com", "*foo.org"]));
+        assert_eq!(c.css_specific[1]["trigger"]["unless-domain"], json!(["*example.com"]));
+        assert!(c.net.is_empty() && c.net_exc.is_empty());
+    }
+
+    #[test]
+    fn junk_lines() {
+        let junk = "[Adblock Plus 2.0]\n! Title: test\n!\n\n   \n@@\n|\n||\n||^\n|||\n$\n$$$\n@@$document\n@@||$document\n##\n#@#\n||a.com|\n|https://|\n||a.com^$domain=\n||a.com^$,\n\u{feff}\n\u{1F600}##.x\n/\n//\n";
+        let c = conv(junk);
+        for r in c.net.iter().chain(&c.net_exc).chain(&c.css_specific).chain(&c.css_exc) {
+            re(r); // every emitted filter is a valid regex
+        }
+        assert!(c.net_exc.is_empty() && c.css_exc.is_empty());
+    }
+
+    #[test]
+    fn bundled_lists_compile() {
+        // Every url-filter the bundled lists produce must be a valid regex (WebKit rejects the
+        // whole list otherwise). regex-lite is close enough to WebKit's subset for a smoke test.
+        let mut c = Converted::default();
+        for l in [include_str!("../assets/easylist.txt"), include_str!("../assets/easyprivacy.txt"), include_str!("../assets/peterlowe.txt"), include_str!("../assets/hush_extra.txt")] {
+            convert(l, &mut c);
+        }
+        assert!(c.net.len() > 10_000);
+        for r in c.net.iter().chain(&c.net_exc) {
+            re(r);
+        }
+    }
+
+    #[test]
+    fn regex_more() {
+        assert_eq!(pattern_to_regex("|https://ads.").unwrap(), "^https://ads\\.");
+        assert_eq!(pattern_to_regex("/ad.js|").unwrap(), "/ad\\.js$");
+        assert_eq!(pattern_to_regex("||a.com^*/ad^x").unwrap(), "^[^:]+://+([^:/]+\\.)?a\\.com[:/].*/ad[^-.%a-zA-Z0-9_]x");
+        assert_eq!(pattern_to_regex("*/banner/*").unwrap(), "/banner/.*");
+        assert!(pattern_to_regex("||").is_none());
+        assert!(pattern_to_regex("|").is_none());
+        assert!(pattern_to_regex("a|b|c|d").is_none());
+        assert!(pattern_to_regex("||a b.com^").is_none());
+    }
+
+    #[test]
+    fn domain_lists() {
+        assert_eq!(domains("A.com|b.org").unwrap(), (vec!["*a.com".into(), "*b.org".into()], vec![]));
+        assert_eq!(domains("~a.com,~b.org").unwrap(), (vec![], vec!["*a.com".into(), "*b.org".into()]));
+        assert!(domains("a.com|~b.com").is_none());
+        assert!(domains("*.a.com").is_none());
+        assert_eq!(domains("").unwrap(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn keep_list_more() {
+        let keep = vec!["wikipedia.org".to_string()];
+        assert!(is_kept("WWW.Wikipedia.org", &keep));
+        assert!(is_kept("en.m.wikipedia.org", &keep));
+        assert!(!is_kept("wikipedia.org.evil.com", &keep));
+        assert!(!is_kept("fakewikipedia.org", &keep));
+        assert!(!is_kept("wikipedia.org", &[]));
     }
 }

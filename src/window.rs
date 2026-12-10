@@ -1043,13 +1043,10 @@ impl HushWindow {
                     }
                     // "Continue to HTTP site" on the warning page: only for the URL it warned about.
                     if url.starts_with("hush://allow-http") {
-                        let want = url::Url::parse(&url).ok().and_then(|u| u.query_pairs().find(|(k, _)| k == "u").map(|(_, v)| v.to_string()));
                         let warned = tab.ivars().http_warning.borrow_mut().take();
-                        if let (Some(w), Some(t)) = (warned, want) {
-                            if w == t {
-                                crate::privacy::remember_http(&urlutil::host_of(&t));
-                                self.load_in_tab(tab, &t);
-                            }
+                        if let Some(t) = urlutil::allowed_http(&url, warned.as_deref()) {
+                            crate::privacy::remember_http(&urlutil::host_of(&t));
+                            self.load_in_tab(tab, &t);
                         }
                         return WKNavigationActionPolicy::Cancel;
                     }
@@ -1059,22 +1056,20 @@ impl HushWindow {
                 let mut target = urlutil::strip_tracking(&url);
                 let base = target.clone().unwrap_or_else(|| url.clone());
                 let host = urlutil::host_of(&base);
-                if base.starts_with("http://") && !urlutil::is_local_host(&host) && crate::privacy::should_upgrade(&base) {
-                    let https_only = store::settings().https_only;
-                    // Sent back to http right after we upgraded: this site's HTTPS doesn't work.
-                    let bounced = tab.as_ref().and_then(|t| t.ivars().upgraded.borrow().clone())
-                        .map(|up| up.replacen("https://", "http://", 1) == base).unwrap_or(false);
-                    match (bounced, urlutil::https_upgrade(&base)) {
-                        (false, Some(up)) => {
+                if base.starts_with("http://") {
+                    let last = tab.as_ref().and_then(|t| t.ivars().upgraded.borrow().clone());
+                    let may = crate::privacy::should_upgrade(&base);
+                    match urlutil::http_nav(&base, may, last.as_deref(), store::settings().https_only) {
+                        urlutil::HttpNav::Upgrade(up) => {
                             if let Some(t) = &tab { *t.ivars().upgraded.borrow_mut() = Some(up.clone()); }
                             target = Some(up);
                         }
-                        _ if https_only => {
+                        urlutil::HttpNav::Warn => {
                             if let Some(t) = &tab { self.show_http_warning(t, wv, &base); }
                             return WKNavigationActionPolicy::Cancel;
                         }
-                        (true, _) => crate::privacy::remember_http(&host),
-                        _ => {}
+                        urlutil::HttpNav::RememberHttp => crate::privacy::remember_http(&host),
+                        urlutil::HttpNav::Keep => {}
                     }
                 }
                 if let Some(t) = target {
@@ -1104,17 +1099,14 @@ impl HushWindow {
             .unwrap_or_else(|| tab.url());
         // HTTPS upgrade failed: fall back to http once for this host.
         let upgraded = tab.ivars().upgraded.borrow_mut().take();
-        if let Some(up) = upgraded {
-            if up == failing {
-                let http = up.replacen("https://", "http://", 1);
-                if store::settings().https_only {
-                    self.show_http_warning(&tab, wv, &http);
-                } else {
-                    crate::privacy::remember_http(&urlutil::host_of(&up));
-                    self.load_in_tab(&tab, &http);
-                }
-                return;
+        if let Some(http) = urlutil::failed_upgrade(upgraded.as_deref(), &failing) {
+            if store::settings().https_only {
+                self.show_http_warning(&tab, wv, &http);
+            } else {
+                crate::privacy::remember_http(&urlutil::host_of(&http));
+                self.load_in_tab(&tab, &http);
             }
+            return;
         }
         let msg = err.localizedDescription().to_string();
         let html = crate::app::error_page(&failing, &msg);

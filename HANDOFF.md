@@ -47,11 +47,14 @@ Last run (2026-12-07, macOS 26.6.2): 1 pass. 2 **fails outside Hush**: AT&T reso
 
 ## Extension status (Helium "Brady Main" profile)
 - Dark Mode Google Docs: works, popup OK.
-- Phantom: background OK. The shim maps its side panel to the toolbar popup (`popup.html?sidePanel=1`), but WebKit sizes popovers to content and a side-panel page has none, so the popover was 16x8 ("click does nothing"). Fixed: `ext::show_side_panel` shows side-panel pages in a fixed 375x600 popover (also when an extension clears its popup). Verified in a fresh devtest profile: page loads at 375x600, React mounts, but the wallet view is empty there (no wallet; onboarding normally opens in a tab). Not yet tried with a real wallet: Phantom is still disabled in `root` (Extensions menu).
+- Phantom: background OK. The shim maps its side panel to the toolbar popup (`popup.html?sidePanel=1`), but WebKit sizes popovers to content and a side-panel page has none, so the popover was 16x8 ("click does nothing"). Fixed: `ext::present_popup` moves WebKit's own popup web view (already loading the page, so it loads once) into a fixed 375x600 popover (`ext::show_panel`); `window.close()` from the page is ignored there, and closing the popover closes the WebKit popup. `ext::show_side_panel` creates a new web view only when an extension has cleared its popup. Verified in a fresh devtest profile: page loads at 375x600, React mounts, but the wallet view is empty there (no wallet; onboarding normally opens in a tab). Not yet tried with a real wallet: Phantom is still disabled in `root` (Extensions menu).
 - Bitwarden: use the Safari build. `ext::sync_app_extensions` copies Safari web extensions from `/Applications/*.app/Contents/PlugIns/*.appex/Contents/Resources` into the profile as `appex.<App>.<plugin>` (refreshed when the manifest version changes; new ones start disabled). `appex.Bitwarden.safari`: background OK at 0% CPU, popup renders. The Chrome build (popup spinner) and Firefox build (99% CPU) stay disabled.
 - Grammarly: spins at about 110% CPU and 500 MB. Disable by default.
 - Claude: background fails (WKWebExtensionContextErrorDomain code 6). Disable.
 - Chrome Remote Desktop: needs native messaging, so it's useless here. Disable.
+
+## Tests
+`cargo test` (37 unit tests, no GUI): URL input/stripping/HTTPS upgrade and HTTPS-Only decisions (`urlutil::http_nav`, `failed_upgrade`, `allowed_http`), filter-list conversion, the Google list, keep-list, extension helpers, Chromium cookie decryption.
 
 ## Remaining
 Done (2026-12-09): import into `root`, default browser, known-bad extensions off on import (`import::KNOWN_BAD`), zero clippy warnings, install.

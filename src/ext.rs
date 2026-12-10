@@ -799,3 +799,74 @@ define_class!(
         }
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid() {
+        let a = stable_uuid("bfnaelmomeimhlpmgjnjophhpkkoljpa");
+        assert_eq!(a, stable_uuid("bfnaelmomeimhlpmgjnjophhpkkoljpa"));
+        assert_ne!(a, stable_uuid("bfnaelmomeimhlpmgjnjophhpkkoljpb"));
+        assert_ne!(stable_uuid(""), stable_uuid("a"));
+        for id in ["", "a", "appex.Bitwarden.safari", "bfnaelmomeimhlpmgjnjophhpkkoljpa"] {
+            let u = stable_uuid(id);
+            // Parses as a UUID, version 4 / RFC 4122 variant shaped.
+            assert!(NSUUID::from_string(&NSString::from_str(&u)).is_some(), "{u}");
+            let parts: Vec<&str> = u.split('-').collect();
+            assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+            assert!(parts[2].starts_with('4') && parts[3].starts_with('8'));
+        }
+        // Pinned: a change would lose every installed extension's storage.
+        assert_eq!(stable_uuid("bfnaelmomeimhlpmgjnjophhpkkoljpa"), "CB776307-D36F-4DE6-8BB6-5AE711598643");
+    }
+
+    #[test]
+    fn side_panel() {
+        assert_eq!(side_panel_path_in(r#"{"side_panel": {"default_path": "/popup.html?sidePanel=1"}}"#).as_deref(), Some("popup.html?sidePanel=1"));
+        assert_eq!(side_panel_path_in(r#"{"side_panel": {"default_path": "panel.html"}}"#).as_deref(), Some("panel.html"));
+        assert_eq!(side_panel_path_in(r#"{"side_panel": {}}"#), None);
+        assert_eq!(side_panel_path_in(r#"{"side_panel": {"default_path": 3}}"#), None);
+        assert_eq!(side_panel_path_in(r#"{"name": "x"}"#), None);
+        assert_eq!(side_panel_path_in("not json"), None);
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ext(name: &str, manifest: &str, locales: &[(&str, &str)]) -> TempDir {
+        let d = std::env::temp_dir().join(format!("hush-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("manifest.json"), manifest).unwrap();
+        for (loc, msgs) in locales {
+            std::fs::create_dir_all(d.join("_locales").join(loc)).unwrap();
+            std::fs::write(d.join("_locales").join(loc).join("messages.json"), msgs).unwrap();
+        }
+        TempDir(d)
+    }
+
+    #[test]
+    fn names() {
+        let d = ext("plain", r#"{"name": "Dark Mode"}"#, &[]);
+        assert_eq!(manifest_name(&d.0).as_deref(), Some("Dark Mode"));
+        // Localized, default locale "en"; message keys are case-insensitive.
+        let d = ext("en", r#"{"name": "__MSG_extName__"}"#, &[("en", r#"{"EXTNAME": {"message": "Phantom"}}"#)]);
+        assert_eq!(manifest_name(&d.0).as_deref(), Some("Phantom"));
+        let d = ext("loc", r#"{"name": "__MSG_appName__", "default_locale": "en_GB"}"#, &[("en", r#"{"appName": {"message": "Wrong"}}"#), ("en_GB", r#"{"appName": {"message": "Bitwarden"}}"#)]);
+        assert_eq!(manifest_name(&d.0).as_deref(), Some("Bitwarden"));
+        // Missing message, missing locale file, missing or broken manifest: None, no panic.
+        let d = ext("nokey", r#"{"name": "__MSG_other__"}"#, &[("en", r#"{"appName": {"message": "X"}}"#)]);
+        assert_eq!(manifest_name(&d.0), None);
+        let d = ext("nofile", r#"{"name": "__MSG_appName__", "default_locale": "fr"}"#, &[]);
+        assert_eq!(manifest_name(&d.0), None);
+        let d = ext("broken", "{", &[]);
+        assert_eq!(manifest_name(&d.0), None);
+        assert_eq!(manifest_name(Path::new("/nonexistent/hush")), None);
+    }
+}
