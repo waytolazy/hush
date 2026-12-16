@@ -11,7 +11,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSButton, NSControlStateValueOn, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPopover, NSPopoverBehavior,
+    NSAutoresizingMaskOptions, NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSControlStateValueOn, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPopover, NSPopoverBehavior,
     NSPopoverDelegate, NSView, NSViewController,
 };
 use objc2_foundation::NSRectEdge;
@@ -161,6 +161,7 @@ pub fn init(mtm: MainThreadMarker) {
             }
         }
     }
+    install_key_monitor();
     dev_sites(mtm);
 }
 
@@ -330,10 +331,30 @@ fn load_then(dir: &Path, id: &str, at: Option<usize>, then: Option<Box<dyn FnOnc
         let dev = std::env::var("HUSH_DEV_SCRIPT").is_ok();
         unsafe {
             let ctx = WKWebExtensionContext::contextForExtension(ext);
-            ctx.setUniqueIdentifier(&NSString::from_str(&stable_uuid(&id)));
+            // The identifier is the extension's `runtime.id` and the host of its pages; extensions match their
+            // own pages with it (Grammarly's popup never initialised while the two differed). It must be set,
+            // with the base URL, before the context loads. Storage written under the old UUID is moved first.
+            let host = ext_host(&id);
+            migrate_storage(&id, &host);
+            ctx.setUniqueIdentifier(&NSString::from_str(&host));
+            if let Some(u) = NSURL::URLWithString(&NSString::from_str(&format!("webkit-extension://{host}/"))) {
+                ctx.setBaseURL(&u);
+            }
             // The user chose to install these, so grant what they ask for up front.
             for p in ext.requestedPermissions().iter() {
                 ctx.setPermissionStatus_forPermission(WKWebExtensionContextPermissionStatus::GrantedExplicitly, &p);
+            }
+            // `nativeMessaging` is optional in some manifests (Bitwarden's Chrome build), yet its code reads
+            // `runtime.sendNativeMessage` without asking: WebKit hides the function until it is granted, and
+            // the build then looped on the TypeError at 100% CPU. `unlimitedStorage` lifts the 10 MB
+            // `storage.local` quota (NewsGuard exceeded it).
+            for p in ext.optionalPermissions().iter() {
+                if Some(&*p) == objc2_web_kit::WKWebExtensionPermissionNativeMessaging {
+                    ctx.setPermissionStatus_forPermission(WKWebExtensionContextPermissionStatus::GrantedExplicitly, &p);
+                }
+            }
+            if let Some(p) = objc2_web_kit::WKWebExtensionPermissionUnlimitedStorage {
+                ctx.setPermissionStatus_forPermission(WKWebExtensionContextPermissionStatus::GrantedExplicitly, p);
             }
             for mp in ext.allRequestedMatchPatterns().iter() {
                 ctx.setPermissionStatus_forMatchPattern(WKWebExtensionContextPermissionStatus::GrantedExplicitly, &mp);
@@ -686,6 +707,83 @@ fn stable_uuid(id: &str) -> String {
     }
     let s = format!("{h1:016X}{h2:016X}");
     format!("{}-{}-4{}-8{}-{}", &s[0..8], &s[8..12], &s[13..16], &s[17..20], &s[20..32])
+}
+
+/// The identifier of extension `id` as WebKit sees it: its `runtime.id` and the host of its pages. A Chrome
+/// extension keeps its Chrome id (32 letters a to p, the folder name), so code that matches its own page
+/// addresses against `runtime.id` works; anything else gets a lowercase stable UUID (hosts are lowercase,
+/// and `runtime.id` has to equal the host).
+fn ext_host(id: &str) -> String {
+    if id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)) { id.to_string() } else { stable_uuid(id).to_lowercase() }
+}
+
+/// What to do with the storage folders of one extension context, given the names in WebKit's
+/// per-controller folder: `Some((from, to))` renames the folder written under the old identifier
+/// (`stable_uuid`) to the new one. Nothing happens when the new folder exists already, or when there
+/// is no old one. A change of letter case only (appex extensions) is a rename too: the disk
+/// ignores case, so `exists("new")` alone would wrongly say it is there already.
+fn storage_rename(names: &[String], old: &str, new: &str) -> Option<(String, String)> {
+    if old == new || names.iter().any(|n| n == new) {
+        return None;
+    }
+    names.iter().any(|n| n == old).then(|| (old.to_string(), new.to_string()))
+}
+
+/// Move extension `id`'s `storage.local` (and its permission state) from the folder of its old
+/// identifier to that of `host`, before WebKit opens it. WebKit keeps it at
+/// `~/Library/WebKit/<bundle id>/WebExtensions/<controller id>/<identifier>/`. Never deletes anything.
+fn migrate_storage(id: &str, host: &str) {
+    let (Some(home), Some(bundle)) = (std::env::var_os("HOME"), objc2_foundation::NSBundle::mainBundle().bundleIdentifier()) else { return };
+    let Some(store) = store::settings().extension_store_id else { return };
+    let dir = PathBuf::from(home).join("Library/WebKit").join(bundle.to_string()).join("WebExtensions").join(store);
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    if let Some((from, to)) = storage_rename(&names, &stable_uuid(id), host) {
+        match std::fs::rename(dir.join(&from), dir.join(&to)) {
+            Ok(()) => eprintln!("hush: extension {id}: moved its storage {from} -> {to}"),
+            Err(e) => eprintln!("hush: extension {id}: could not move its storage {from} -> {to}: {e}"),
+        }
+    }
+}
+
+/// Add the context-menu items of every loaded extension for `tab` to `menu` (a page's right-click menu).
+pub fn add_menu_items(menu: &NSMenu, tab: &HushTab) {
+    if private_window(tab.window().as_deref()) {
+        return;
+    }
+    let items: Vec<Retained<NSMenuItem>> = LOADED.with(|l| {
+        l.borrow().iter().flat_map(|x| unsafe { x.ctx.menuItemsForTab(tab_obj(tab)).iter().collect::<Vec<_>>() }).collect()
+    });
+    for (i, item) in items.iter().enumerate() {
+        if i == 0 {
+            menu.addItem(&NSMenuItem::separatorItem(MainThreadMarker::from(menu)));
+        }
+        menu.addItem(item);
+    }
+}
+
+/// Run the command of an extension whose shortcut `event` is (the keys of `commands` in a manifest).
+fn perform_command_for_event(event: &NSEvent) -> bool {
+    if LOADED.with(|l| l.borrow().is_empty()) {
+        return false;
+    }
+    // Only with a modifier: a bare key is typing, whatever an extension binds it to.
+    let mods = event.modifierFlags();
+    if !mods.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option) {
+        return false;
+    }
+    LOADED.with(|l| l.borrow().iter().any(|x| unsafe { x.ctx.performCommandForEvent(event) }))
+}
+
+/// Let extension keyboard shortcuts through to the extensions before the menus and pages see them.
+fn install_key_monitor() {
+    let block = RcBlock::new(|e: NonNull<NSEvent>| -> *mut NSEvent {
+        let event = unsafe { e.as_ref() };
+        if perform_command_for_event(event) { ptr::null_mut() } else { e.as_ptr() }
+    });
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
+    // The monitor lives as long as the app does.
+    std::mem::forget(monitor);
 }
 
 /// Web view configuration for loading an extension's own pages (webkit-extension://…).
@@ -1792,6 +1890,31 @@ setTimeout(tick, 0);
         }
         // Pinned: a change would lose every installed extension's storage.
         assert_eq!(stable_uuid("bfnaelmomeimhlpmgjnjophhpkkoljpa"), "CB776307-D36F-4DE6-8BB6-5AE711598643");
+    }
+
+    #[test]
+    fn identity() {
+        assert_eq!(ext_host("bfnaelmomeimhlpmgjnjophhpkkoljpa"), "bfnaelmomeimhlpmgjnjophhpkkoljpa");
+        for id in ["appex.Bitwarden.safari", "bfnaelmomeimhlpmgjnjophhpkkoljpq", "short", ""] {
+            let h = ext_host(id);
+            assert_eq!(h, stable_uuid(id).to_lowercase());
+            assert_eq!(h, h.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn storage_moves_with_the_identifier() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        // Chrome id: old UUID folder becomes the id folder.
+        assert_eq!(storage_rename(&names(&["CB776307-D36F", "other"]), "CB776307-D36F", "bfnaelmomeimhlpmgjnjophhpkkoljpa"), pair("CB776307-D36F", "bfnaelmomeimhlpmgjnjophhpkkoljpa"));
+        // Only the case changes: still a rename (on disk it is the same folder).
+        assert_eq!(storage_rename(&names(&["D7405C09-13AB"]), "D7405C09-13AB", "d7405c09-13ab"), pair("D7405C09-13AB", "d7405c09-13ab"));
+        // Already moved (or a fresh install): nothing to do, and never overwrite.
+        assert_eq!(storage_rename(&names(&["d7405c09-13ab"]), "D7405C09-13AB", "d7405c09-13ab"), None);
+        assert_eq!(storage_rename(&names(&["A", "b"]), "A", "b"), None);
+        assert_eq!(storage_rename(&names(&["x"]), "A", "b"), None);
+        assert_eq!(storage_rename(&names(&["A"]), "A", "A"), None);
     }
 
     #[test]

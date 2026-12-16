@@ -872,7 +872,7 @@ impl HushWindow {
         let mtm = self.mtm();
         let frame = self.ivars().content.get().map(|c| c.bounds()).unwrap_or(NSRect::ZERO);
         let config = cfg.unwrap_or_else(|| self.config());
-        let wv = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, config) };
+        let wv = crate::tab::HushWebView::create(mtm, frame, config, tab);
         unsafe {
             wv.setNavigationDelegate(Some(ProtocolObject::from_ref(self)));
             wv.setUIDelegate(Some(ProtocolObject::from_ref(self)));

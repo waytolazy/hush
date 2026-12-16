@@ -6,10 +6,10 @@ use std::ptr;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
-use objc2_app_kit::NSImage;
-use objc2_foundation::{MainThreadMarker, NSError, NSString, NSURL};
-use objc2_web_kit::{WKNavigation, WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow, WKWebView};
+use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly, Message};
+use objc2_app_kit::{NSEvent, NSImage, NSMenu};
+use objc2_foundation::{MainThreadMarker, NSError, NSRect, NSString, NSURL};
+use objc2_web_kit::{WKNavigation, WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow, WKWebView, WKWebViewConfiguration};
 
 use crate::window::HushWindow;
 
@@ -37,6 +37,38 @@ pub struct TabIvars {
     pub simulated: RefCell<Option<Retained<WKNavigation>>>,
     /// The committed page is one of those: not a visit, so no history, title or favicon for it.
     pub on_simulated: Cell<bool>,
+}
+
+pub struct WebViewIvars {
+    tab: RefCell<Weak<HushTab>>,
+}
+
+define_class!(
+    /// The page view of a tab: a WKWebView that adds the extensions' context-menu items to its menu.
+    #[unsafe(super(WKWebView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HushWebView"]
+    #[ivars = WebViewIvars]
+    pub struct HushWebView;
+
+    impl HushWebView {
+        #[unsafe(method(willOpenMenu:withEvent:))]
+        fn will_open_menu(&self, menu: &NSMenu, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), willOpenMenu: menu, withEvent: event] };
+            let tab = self.ivars().tab.borrow().load();
+            if let Some(t) = tab {
+                crate::ext::add_menu_items(menu, &t);
+            }
+        }
+    }
+);
+
+impl HushWebView {
+    pub fn create(mtm: MainThreadMarker, frame: NSRect, config: &WKWebViewConfiguration, tab: &HushTab) -> Retained<WKWebView> {
+        let this = mtm.alloc::<Self>().set_ivars(WebViewIvars { tab: RefCell::new(Weak::from_retained(&tab.retain())) });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame, configuration: config] };
+        Retained::into_super(this)
+    }
 }
 
 define_class!(
