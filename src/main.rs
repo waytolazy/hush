@@ -4,6 +4,7 @@ mod bookmarkbar;
 mod ext;
 mod favicon;
 mod import;
+mod nativemsg;
 mod privacy;
 mod search;
 mod store;
