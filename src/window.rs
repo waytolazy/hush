@@ -217,19 +217,22 @@ define_class!(
         }
 
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
-        fn js_alert(&self, _wv: &WKWebView, msg: &NSString, frame: &WKFrameInfo, done: &block2::DynBlock<dyn Fn()>) {
+        fn js_alert(&self, wv: &WKWebView, msg: &NSString, frame: &WKFrameInfo, done: &block2::DynBlock<dyn Fn()>) {
+            if crate::cdp::intercept_alert(wv, &msg.to_string(), done) { return; }
             self.alert(&frame_host(frame), &msg.to_string(), &["OK"]);
             done.call(());
         }
 
         #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
-        fn js_confirm(&self, _wv: &WKWebView, msg: &NSString, frame: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(objc2::runtime::Bool)>) {
+        fn js_confirm(&self, wv: &WKWebView, msg: &NSString, frame: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(objc2::runtime::Bool)>) {
+            if crate::cdp::intercept_confirm(wv, &msg.to_string(), done) { return; }
             let ok = self.alert(&frame_host(frame), &msg.to_string(), &["OK", "Cancel"]) == 0;
             done.call((objc2::runtime::Bool::new(ok),));
         }
 
         #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
-        fn js_prompt(&self, _wv: &WKWebView, prompt: &NSString, default: Option<&NSString>, frame: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(*mut NSString)>) {
+        fn js_prompt(&self, wv: &WKWebView, prompt: &NSString, default: Option<&NSString>, frame: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(*mut NSString)>) {
+            if crate::cdp::intercept_prompt(wv, &prompt.to_string(), &default.map(|d| d.to_string()).unwrap_or_default(), done) { return; }
             let mtm = self.mtm();
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str(&format!("{} says", frame_host(frame))));

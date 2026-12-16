@@ -124,7 +124,90 @@
     },
     idle: () => ({ IdleState: enumProxy(), queryState: ok("active"), setDetectionInterval() {}, getAutoLockDelay: ok(0), onStateChanged: ev() }),
     tabGroups: () => ({ TAB_GROUP_ID_NONE: -1, Color: enumProxy(), query: ok([]), get: ok(null), update: ok(null), move: ok(null), onCreated: ev(), onUpdated: ev(), onRemoved: ev(), onMoved: ev() }),
-    debugger: () => ({ attach: no("debugger"), detach: ok(), sendCommand: no("debugger"), getTargets: ok([]), onEvent: ev(), onDetach: ev() }),
+    // An extension that declares "debugger" gets the real thing: the commands go to Hush over the reserved native
+    // application id "hush.debugger" (answered by Hush itself, see cdp.rs); every other one keeps the stub.
+    debugger: () => {
+      const stub = { attach: no("debugger"), detach: ok(), sendCommand: no("debugger"), getTargets: ok([]), onEvent: ev(), onDetach: ev() };
+      let declared = false;
+      try { declared = (native.runtime.getManifest().permissions || []).includes("debugger") && typeof native.runtime.connectNative === "function"; } catch (e) {}
+      if (!declared) return stub;
+      const sets = { event: new Set(), detach: new Set() };
+      const evt = (s) => ({ addListener: (f) => { s.add(f); }, removeListener: (f) => { s.delete(f); }, hasListener: (f) => s.has(f), hasListeners: () => s.size > 0 });
+      const attached = new Set();
+      const pending = new Map();
+      let port = null, seq = 0;
+      const fire = (s, ...a) => { for (const f of [...s]) { try { f(...a); } catch (e) { console.error(e); } } };
+      const lost = (why) => { for (const t of [...attached]) { attached.delete(t); fire(sets.detach, { tabId: t }, why); } };
+      const open = () => {
+        if (port) return port;
+        const p = native.runtime.connectNative("hush.debugger");
+        p.onMessage.addListener((m) => {
+          if (!m) return;
+          if (m.ev === "event") { fire(sets.event, { tabId: m.tabId }, m.method, m.params); return; }
+          if (m.ev === "detach") { attached.delete(m.tabId); fire(sets.detach, { tabId: m.tabId }, m.reason || "target_closed"); return; }
+          const w = pending.get(m.id);
+          if (!w) return;
+          pending.delete(m.id);
+          if (m.ok) w.res(m.result); else w.rej(new Error(m.error || "debugger error"));
+        });
+        p.onDisconnect.addListener(() => {
+          const err = (p.error && p.error.message) || "The debugger connection closed.";
+          if (port === p) port = null;
+          for (const w of pending.values()) w.rej(new Error(err));
+          pending.clear();
+          lost("target_closed");
+        });
+        port = p;
+        return p;
+      };
+      const call = (op, o) => new Promise((res, rej) => {
+        const id = ++seq;
+        pending.set(id, { res, rej });
+        try { open().postMessage(Object.assign({ id, op }, o)); } catch (e) { pending.delete(id); rej(e); }
+      });
+      const tabOf = (t) => {
+        if (!t || typeof t.tabId !== "number") throw new Error("Invalid target: only { tabId } is supported in Hush.");
+        return t.tabId;
+      };
+      const finish = (args, p) => {
+        const cb = args.find((x) => typeof x === "function");
+        if (!cb) return p;
+        p.then((v) => cb(v), (e) => { console.warn("debugger:", e && e.message); cb(); });
+        return undefined;
+      };
+      return {
+        attach: (...a) => finish(a, (async () => {
+          const tabId = tabOf(a[0]);
+          if (attached.has(tabId)) throw new Error("Another debugger is already attached to the tab with id: " + tabId + ".");
+          const hint = { tabId };
+          try {
+            const t = await native.tabs.get(tabId);
+            hint.index = t.index; hint.url = t.url; hint.title = t.title; hint.active = !!t.active;
+            const ws = await native.windows.getAll();
+            hint.window = ws.findIndex((w) => w.id === t.windowId);
+          } catch (e) {}
+          await call("attach", { tabId, hint });
+          attached.add(tabId);
+        })()),
+        detach: (...a) => finish(a, (async () => {
+          const tabId = tabOf(a[0]);
+          if (!attached.has(tabId)) throw new Error("Debugger is not attached to the tab with id: " + tabId + ".");
+          attached.delete(tabId);
+          await call("detach", { tabId });
+        })()),
+        sendCommand: (...a) => finish(a, (async () => {
+          const tabId = tabOf(a[0]);
+          if (!attached.has(tabId)) throw new Error("Debugger is not attached to the tab with id: " + tabId + ".");
+          return call("cmd", { tabId, method: String(a[1]), params: typeof a[2] === "object" && a[2] ? a[2] : {} });
+        })()),
+        getTargets: (...a) => finish(a, (async () => {
+          const ts = await native.tabs.query({});
+          return ts.map((t) => ({ type: "page", id: "tab-" + t.id, tabId: t.id, title: t.title || "", url: t.url || "", attached: attached.has(t.id), faviconUrl: t.favIconUrl }));
+        })()),
+        onEvent: evt(sets.event),
+        onDetach: evt(sets.detach),
+      };
+    },
     notifications: () => ({ TemplateType: enumProxy(), create: ok(""), update: ok(false), clear: ok(true), getAll: ok({}), getPermissionLevel: ok("granted"), onClicked: ev(), onClosed: ev(), onButtonClicked: ev(), onShowSettings: ev() }),
     fontSettings: () => ({ getFontList: ok([]), getFont: ok({ fontId: "" }), setFont: ok(), clearFont: ok(), onFontChanged: ev() }),
     downloads: () => ({ download: no("downloads"), search: ok([]), cancel: ok(), open: ok(), show: ok(), erase: ok([]), onCreated: ev(), onChanged: ev(), onErased: ev(), onDeterminingFilename: ev() }),

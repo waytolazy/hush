@@ -271,12 +271,12 @@ pub fn ns_error(msg: &str) -> Retained<NSError> {
 }
 
 /// JSON text from the page -> Foundation object for WebKit.
-fn json_to_object(bytes: &[u8]) -> Option<Retained<AnyObject>> {
+pub fn json_to_object(bytes: &[u8]) -> Option<Retained<AnyObject>> {
     let data = NSData::with_bytes(bytes);
     NSJSONSerialization::JSONObjectWithData_options_error(&data, NSJSONReadingOptions(1 << 2)).ok()
 }
 
-fn object_to_json(obj: &AnyObject) -> Option<Vec<u8>> {
+pub fn object_to_json(obj: &AnyObject) -> Option<Vec<u8>> {
     let data = unsafe { NSJSONSerialization::dataWithJSONObject_options_error(obj, NSJSONWritingOptions(1 << 2)) }.ok()?;
     Some(data.to_vec())
 }
