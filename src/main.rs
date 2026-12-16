@@ -3,6 +3,7 @@ mod bench;
 mod bookmarkbar;
 mod cdp;
 mod ext;
+mod extnav;
 mod favicon;
 mod identity;
 mod import;
