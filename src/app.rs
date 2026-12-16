@@ -523,6 +523,10 @@ fn hush_content_controller(mtm: MainThreadMarker, msg: &MessageHandler) -> Retai
             &WKContentWorld::defaultClientWorld(mtm),
         );
         ucc.addUserScript(&referrer);
+        if let Some(src) = crate::ext::chrome_alias_script() {
+            let alias = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(&src), WKUserScriptInjectionTime::AtDocumentStart, false);
+            ucc.addUserScript(&alias);
+        }
     }
     ucc
 }

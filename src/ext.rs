@@ -259,13 +259,32 @@ fn prepare(dir: &Path, access: &SiteAccess) {
         m.pointer("/options_ui/page"),
         m.pointer("/side_panel/default_path"),
     ];
-    for page in pages.into_iter().flatten().filter_map(|v| v.as_str()) {
-        let path = dir.join(page.trim_start_matches('/').split(['?', '#']).next().unwrap_or(""));
+    let mut paths: Vec<PathBuf> = pages.into_iter().flatten().filter_map(|v| v.as_str())
+        .map(|page| dir.join(page.trim_start_matches('/').split(['?', '#']).next().unwrap_or(""))).collect();
+    // Every other HTML page too: Claude sets its side panel at run time (sidePanel.setOptions), so no manifest
+    // key names it, and without the shim that page has no sidePanel, tabGroups... and renders blank.
+    html_pages(dir, 0, &mut paths);
+    paths.sort();
+    paths.dedup();
+    for path in paths {
         let Ok(html) = std::fs::read_to_string(&path) else { continue };
         if html.contains("hush-compat.js") {
             continue;
         }
         write_atomic(&path, with_shim_tag(&html, "<script src=\"/hush-compat.js\"></script>").as_bytes());
+    }
+}
+
+fn html_pages(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() && depth < 3 && e.file_name() != "node_modules" {
+            html_pages(&p, depth + 1, out);
+        } else if t.is_file() && p.extension().is_some_and(|x| x == "html" || x == "htm") {
+            out.push(p);
+        }
     }
 }
 
@@ -383,6 +402,80 @@ fn load_then(dir: &Path, id: &str, at: Option<usize>, then: Option<Box<dyn FnOnc
         if let Some(f) = then.borrow_mut().take() { f(); }
     });
     unsafe { WKWebExtension::extensionWithResourceBaseURL_completionHandler(&url, &block, MainThreadMarker::new().unwrap()) };
+}
+
+const SIDE_PANEL_APP: &str = "hush.sidepanel";
+
+fn reply_copy(reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) -> RcBlock<dyn Fn(*mut AnyObject, *mut NSError)> {
+    reply.copy()
+}
+
+/// `{path, tabId}` from the shim's `sidePanel.open`: shows that page of the extension in the side-panel popover.
+fn side_panel_request(msg: &AnyObject, x: &WKWebExtensionContext) -> bool {
+    let Some(id) = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| l.id.clone())) else { return false };
+    let Some(path) = ns_dict_string(msg, "path") else { return false };
+    let page = path.trim_start_matches('/');
+    let file = page.split(['?', '#']).next().unwrap_or("");
+    // Only a page inside the extension's own folder.
+    if file.is_empty() || file.split('/').any(|c| c == "..") || !ext_dir().join(&id).join(file).is_file() {
+        return false;
+    }
+    show_side_panel(&id, x, page);
+    true
+}
+
+fn ns_dict_string(msg: &AnyObject, key: &str) -> Option<String> {
+    let d = msg.downcast_ref::<objc2_foundation::NSDictionary>()?;
+    let d: &objc2_foundation::NSDictionary<NSString, AnyObject> = unsafe { &*(d as *const objc2_foundation::NSDictionary as *const _) };
+    d.objectForKey(&NSString::from_str(key)).and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string())
+}
+
+/// Whether the extension's manifest asks for `perm` (the manifest on disk, so that permissions WebKit does not
+/// know, like `clipboardRead`, count too).
+fn declares(id: &str, perm: &str) -> bool {
+    std::fs::read_to_string(ext_dir().join(id).join("manifest.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|m| manifest_declares(&m, perm))
+}
+
+fn manifest_declares(m: &serde_json::Value, perm: &str) -> bool {
+    string_list(m, "permissions").iter().any(|p| p == perm)
+}
+
+/// Answers for an extension with no real host behind it (a Safari app extension; Hush loads those without
+/// their container app). Bitwarden's vault-timeout loop awaits a `sleep` answer the app gives after 10 s, and
+/// its clipboard helpers send `copyToClipboard` / `readFromClipboard`; those two work through the system
+/// pasteboard when the extension declares clipboardWrite / clipboardRead. Anything else fails after a second.
+fn stand_in(msg: &AnyObject, x: &WKWebExtensionContext, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+    let cmd = ns_dict_string(msg, "command");
+    let id = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| l.id.clone())).unwrap_or_default();
+    let reply = reply_copy(reply);
+    let fail = |r: &RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>| {
+        let err = NSError::new(1, ns_string!("HushNativeMessaging"));
+        r.call((ptr::null_mut(), Retained::as_ptr(&err) as *mut NSError));
+    };
+    match cmd.as_deref() {
+        Some("copyToClipboard") if declares(&id, "clipboardWrite") => {
+            let text = ns_dict_string(msg, "data").unwrap_or_default();
+            unsafe {
+                let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                pb.clearContents();
+                pb.setString_forType(&NSString::from_str(&text), objc2_app_kit::NSPasteboardTypeString);
+            }
+            reply.call((ptr::null_mut(), ptr::null_mut()));
+        }
+        Some("readFromClipboard") if declares(&id, "clipboardRead") => {
+            let text = unsafe { objc2_app_kit::NSPasteboard::generalPasteboard().stringForType(objc2_app_kit::NSPasteboardTypeString) }.unwrap_or_default();
+            reply.call((Retained::as_ptr(&text) as *mut AnyObject, ptr::null_mut()));
+        }
+        other => {
+            let (secs, ok) = native_reply(other);
+            let later = RcBlock::new(move |_t: NonNull<objc2_foundation::NSTimer>| {
+                if ok { reply.call((ptr::null_mut(), ptr::null_mut())) } else { fail(&reply) }
+            });
+            unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &later) };
+        }
+    }
 }
 
 /// Seconds to wait before answering a native message, and whether the answer is success. A `sleep`
@@ -719,6 +812,42 @@ pub fn debug_popup(id: &str, tab: &HushTab) {
     });
     let js = "(() => { try { return String(document.readyState + ' | ' + document.title + ' | size ' + innerWidth + 'x' + innerHeight + ' | elements ' + document.querySelectorAll('*').length + ' | ' + (document.body ? (document.body.innerText.slice(0, 200) || document.body.innerHTML.slice(0, 600)) : 'nobody')); } catch (e) { return 'error ' + e; } })()";
     unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(js), Some(&block)) };
+}
+
+/// The Chrome extension id (32 letters a-p) of a loaded extension, which is its folder name when it came from
+/// Chrome. None for Safari app extensions (`appex.*`), anything else, and a folder whose name disagrees with the
+/// id its manifest `key` stands for. Native messaging trusts only this, never anything in a message.
+fn chrome_id_of(ctx: &WKWebExtensionContext) -> Option<String> {
+    let id = LOADED.with(|l| l.borrow().iter().find(|x| ptr::eq(&*x.ctx, ctx)).map(|x| x.id.clone()))?;
+    if !is_chrome_id(&id) { return None; }
+    let key = std::fs::read_to_string(ext_dir().join(&id).join("manifest.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|m| m.get("key").and_then(|k| k.as_str()).map(String::from));
+    match key {
+        Some(k) if crate::nativemsg::id_from_key(&k).as_deref() != Some(&id) => None,
+        _ => Some(id),
+    }
+}
+
+fn is_chrome_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+/// Page-world script that makes `chrome` an alias of `browser` on the web pages the installed extensions
+/// accept in `externally_connectable.matches` (WebKit only exposes `browser` there). None if there are none.
+pub fn chrome_alias_script() -> Option<String> {
+    let mut patterns: Vec<String> = Vec::new();
+    let disabled = store::settings().disabled_extensions;
+    for e in std::fs::read_dir(ext_dir()).ok()?.flatten() {
+        if disabled.contains(&e.file_name().to_string_lossy().to_string()) { continue; }
+        let Ok(text) = std::fs::read_to_string(e.path().join("manifest.json")) else { continue };
+        let Ok(m) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        patterns.extend(string_list(&m["externally_connectable"], "matches"));
+    }
+    patterns.sort();
+    patterns.dedup();
+    if patterns.is_empty() { return None; }
+    Some(include_str!("../assets/chrome-alias.js").replacen("/*PATTERNS*/[]", &serde_json::to_string(&patterns).ok()?, 1))
 }
 
 fn find(id: &str) -> Option<Retained<WKWebExtensionContext>> {
@@ -1208,29 +1337,32 @@ define_class!(
             done.call((ptr::null_mut(),));
         }
 
-        /// Native messaging (`runtime.sendNativeMessage`). Hush loads Safari web extensions without
-        /// their container app, so nothing answers. Bitwarden's Safari build paces its vault-timeout
-        /// loop with a "sleep" message the app answers after 10 s; an instant error made that loop
-        /// burn a full CPU core. Answer "sleep" the way the app does; everything else is unsupported
-        /// and fails after a second (see `native_reply`).
+        /// `runtime.sendNativeMessage(host, message)`. Chrome-build extensions that declare `nativeMessaging`
+        /// reach the real host their `allowed_origins` names (see `nativemsg`). `hush.sidepanel` is Hush's
+        /// private channel for the shim's `sidePanel.open`. Safari app extensions have no Chrome id and no
+        /// container app here, so they get the stand-ins in `stand_in`: Bitwarden's `sleep` pacing and its
+        /// clipboard commands.
         #[unsafe(method(webExtensionController:sendMessage:toApplicationWithIdentifier:forExtensionContext:replyHandler:))]
-        fn native_message(&self, _c: &WKWebExtensionController, msg: &AnyObject, _app: Option<&NSString>, _x: &WKWebExtensionContext, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
-            let cmd = msg.downcast_ref::<objc2_foundation::NSDictionary>().and_then(|d| {
-                let d: &objc2_foundation::NSDictionary<NSString, AnyObject> = unsafe { &*(d as *const objc2_foundation::NSDictionary as *const _) };
-                d.objectForKey(ns_string!("command")).and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string())
-            });
-            let (secs, ok) = native_reply(cmd.as_deref());
-            if std::env::var("HUSH_DEV_SCRIPT").is_ok() { eprintln!("hush: native message {cmd:?}: answered in {secs} s, success={ok}"); }
-            let reply = reply.copy();
-            let later = RcBlock::new(move |_t: NonNull<objc2_foundation::NSTimer>| {
-                if ok {
-                    reply.call((ptr::null_mut(), ptr::null_mut()));
-                } else {
-                    let err = NSError::new(1, ns_string!("HushNativeMessaging"));
-                    reply.call((ptr::null_mut(), Retained::as_ptr(&err) as *mut NSError));
-                }
-            });
-            unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &later) };
+        fn native_message(&self, _c: &WKWebExtensionController, msg: &AnyObject, app: Option<&NSString>, x: &WKWebExtensionContext, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+            let app = app.map(|a| a.to_string());
+            if app.as_deref() == Some(SIDE_PANEL_APP) {
+                let ok = side_panel_request(msg, x);
+                let r = reply_copy(reply);
+                if ok { r.call((ptr::null_mut(), ptr::null_mut())) } else { r.call((ptr::null_mut(), Retained::as_ptr(&crate::nativemsg::ns_error("Cannot open that side panel.")) as *mut NSError)) }
+                return;
+            }
+            if let Some(cid) = chrome_id_of(x).filter(|id| declares(id, "nativeMessaging")) {
+                crate::nativemsg::send_once(msg, app.as_deref(), Some(&cid), reply);
+                return;
+            }
+            stand_in(msg, x, reply);
+        }
+
+        /// `runtime.connectNative(host)`: a long-lived connection to a native messaging host.
+        #[unsafe(method(webExtensionController:connectUsingMessagePort:forExtensionContext:completionHandler:))]
+        fn native_connect(&self, _c: &WKWebExtensionController, port: &objc2_web_kit::WKWebExtensionMessagePort, x: &WKWebExtensionContext, done: &block2::DynBlock<dyn Fn(*mut NSError)>) {
+            let id = chrome_id_of(x).filter(|id| declares(id, "nativeMessaging"));
+            crate::nativemsg::connect(port, id.as_deref(), done);
         }
 
         #[unsafe(method(webExtensionController:promptForPermissions:inTab:forExtensionContext:completionHandler:))]
@@ -1529,6 +1661,16 @@ setTimeout(tick, 0);
         let out = std::process::Command::new(jsc).arg(&file).output().unwrap();
         std::fs::remove_file(&file).ok();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "function,object", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn manifest_permissions() {
+        let m: serde_json::Value = serde_json::from_str(r#"{"permissions": ["storage", "clipboardWrite", "nativeMessaging"], "optional_permissions": ["clipboardRead"]}"#).unwrap();
+        assert!(manifest_declares(&m, "nativeMessaging"));
+        assert!(manifest_declares(&m, "clipboardWrite"));
+        assert!(!manifest_declares(&m, "clipboardRead"), "only what it asks for outright");
+        assert!(is_chrome_id("fcoeoabgfenejglbffodgkkbkcdhcgfn"));
+        assert!(!is_chrome_id("appex.Bitwarden.safari") && !is_chrome_id("fcoeoabgfenejglbffodgkkbkcdhcgfq"));
     }
 
     #[test]

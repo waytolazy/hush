@@ -69,9 +69,16 @@
         return Promise.resolve();
       },
       getPanelBehavior: () => Promise.resolve({ openPanelOnActionClick: panel.onClick }),
-      setOptions: (o) => { if (o && o.path) panel.path = o.path; return Promise.resolve(); },
+      setOptions: (o) => { if (o && o.path) { if (o.tabId != null) panel.tabs[o.tabId] = o.path; else panel.path = o.path; } return Promise.resolve(); },
       getOptions: () => Promise.resolve({ path: panel.path, enabled: true }),
-      open: () => (panel.path && has(native, "tabs") ? native.tabs.create({ url: native.runtime.getURL(panel.path) }).then(() => {}) : Promise.resolve()),
+      // Hush shows the page in its side-panel popover (the reserved native application id "hush.sidepanel" is
+      // answered by Hush itself); an extension without nativeMessaging gets the page in a tab instead.
+      open: (o) => {
+        const path = (o && o.tabId != null && panel.tabs[o.tabId]) || panel.path;
+        if (!path) return Promise.resolve();
+        const inTab = () => (has(native, "tabs") ? native.tabs.create({ url: native.runtime.getURL(path) }).then(() => {}) : Promise.resolve());
+        try { return Promise.resolve(native.runtime.sendNativeMessage("hush.sidepanel", { path })).then(() => {}, inTab); } catch (e) { return inTab(); }
+      },
     }),
     identity: () => ({
       getRedirectURL: (p = "") => `https://${native.runtime && native.runtime.id}.chromiumapp.org/${p}`,
@@ -91,7 +98,7 @@
     gcm: () => ({ register: no("gcm"), unregister: ok(), send: no("gcm"), onMessage: ev(), onMessagesDeleted: ev(), onSendError: ev() }),
     instanceID: () => ({ getID: ok(""), getToken: no("instanceID"), deleteToken: ok(), deleteID: ok(), onTokenRefresh: ev() }),
   };
-  const panel = { path: null, onClick: false };
+  const panel = { path: null, onClick: false, tabs: {} };
   try { const m = native.runtime.getManifest(); panel.path = m.side_panel && m.side_panel.default_path; } catch (e) {}
   // The namespaces WebKit has: fixed up at the end, after the stubs below are added next to them.
   const natives = Object.getOwnPropertyNames(native);
