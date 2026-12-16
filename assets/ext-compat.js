@@ -105,6 +105,27 @@
   for (const [name, make] of Object.entries(stubs)) {
     if (!has(native, name)) define(native, name, make());
   }
+  // More namespaces WebKit lacks, read at startup or used on common paths by Chrome extensions.
+  const manifest = (() => { try { return native.runtime.getManifest() || {}; } catch (e) { return {}; } })();
+  const setting = () => ({ get: ok({ value: false, levelOfControl: "not_controllable" }), set: no("privacy settings"), clear: no("privacy settings"), onChange: ev() });
+  const settings = (names) => Object.fromEntries(names.map((n) => [n, setting()]));
+  const more = {
+    commands: () => ({ getAll: ok([]), onCommand: ev(), onChanged: ev() }),
+    management: () => {
+      const self = () => ({ id: native.runtime && native.runtime.id, name: manifest.name || "", shortName: manifest.short_name || manifest.name || "", description: manifest.description || "", version: manifest.version || "", enabled: true, mayDisable: false, type: "extension", installType: "normal", permissions: manifest.permissions || [], hostPermissions: manifest.host_permissions || [], optionsUrl: "", homepageUrl: manifest.homepage_url || "" });
+      return { getSelf: (...a) => ok(self())(...a), getAll: ok([]), get: no("management.get"), uninstallSelf: no("management.uninstallSelf"), setEnabled: ok(), onInstalled: ev(), onUninstalled: ev(), onEnabled: ev(), onDisabled: ev() };
+    },
+    theme: () => ({ update: ok(), reset: ok(), getCurrent: ok({}), onUpdated: ev() }),
+    cookies: () => ({ get: ok(null), getAll: ok([]), getAllCookieStores: ok([]), set: no("cookies.set"), remove: ok(null), onChanged: ev() }),
+    privacy: () => ({
+      services: settings(["autofillAddressEnabled", "autofillCreditCardEnabled", "autofillEnabled", "passwordSavingEnabled", "safeBrowsingEnabled", "safeBrowsingExtendedReportingEnabled", "searchSuggestEnabled", "spellingServiceEnabled", "translationServiceEnabled"]),
+      network: settings(["networkPredictionEnabled", "webRTCIPHandlingPolicy"]),
+      websites: settings(["adMeasurementEnabled", "doNotTrackEnabled", "fledgeEnabled", "hyperlinkAuditingEnabled", "protectedContentEnabled", "referrersEnabled", "relatedWebsiteSetsEnabled", "thirdPartyCookiesAllowed", "topicsEnabled"]),
+    }),
+  };
+  for (const [name, make] of Object.entries(more)) {
+    if (!has(native, name)) define(native, name, make());
+  }
   // An extension limited to some sites (see `limit_content_scripts` in ext.rs) has its manifest's content
   // scripts cut down to them before WebKit reads it, and the ones it registers while it runs are cut
   // down here the same way: a pattern for every site becomes one per allowed host, same scheme and path.
@@ -142,6 +163,8 @@
       return t;
     }).filter((x) => !Array.isArray(x.matches) || x.matches.length).map(limit);
     const add = {};
+    if (!has(s, "ExecutionWorld")) add.ExecutionWorld = { ISOLATED: "ISOLATED", MAIN: "MAIN" };
+    if (!has(s, "StyleOrigin")) add.StyleOrigin = { AUTHOR: "AUTHOR", USER: "USER" };
     if (register) add.registerContentScripts = (x, cb) => register.call(s, clean(x), cb);
     if (update) add.updateContentScripts = (x, cb) => update.call(s, clean(x), cb);
     adopt(s, add);
@@ -151,6 +174,45 @@
     if (!has(native.runtime, "getContexts")) add.getContexts = ok([]);
     if (!has(native.runtime, "ContextType")) add.ContextType = enumProxy();
     if (!has(native.runtime, "OnInstalledReason")) add.OnInstalledReason = { INSTALL: "install", UPDATE: "update", CHROME_UPDATE: "chrome_update", SHARED_MODULE_UPDATE: "shared_module_update" };
+    if (!has(native.runtime, "requestUpdateCheck")) {
+      add.requestUpdateCheck = (...a) => {
+        const cb = a.find((x) => typeof x === "function");
+        if (cb) { try { cb("no_update", {}); } catch (e) {} }
+        return Promise.resolve({ status: "no_update" });
+      };
+    }
+    // A native port that fails (no such host, not allowed) disconnects with `port.error`; Chrome shows it to
+    // onDisconnect listeners as runtime.lastError, which is where extensions read "not found" / "forbidden".
+    const rt = native.runtime;
+    const connectNative = rt.connectNative;
+    if (connectNative) {
+      let portError = null;
+      let desc = null;
+      for (let o = rt; o && !desc; o = Object.getPrototypeOf(o)) desc = Object.getOwnPropertyDescriptor(o, "lastError");
+      const inner = () => { try { return desc ? (desc.get ? desc.get.call(rt) : desc.value) : null; } catch (e) { return null; } };
+      try { Object.defineProperty(rt, "lastError", { get: () => portError || inner(), configurable: true }); } catch (e) { dbg("cannot define lastError: " + e); }
+      add.connectNative = (...a) => {
+        const port = connectNative.apply(rt, a);
+        try {
+          const od = port && port.onDisconnect;
+          const addListener = od && od.addListener;
+          if (addListener) {
+            const wrapped = new Map();
+            define(od, "addListener", (fn) => {
+              const w = (p) => {
+                const e = (p && p.error) || (port && port.error);
+                portError = e ? { message: typeof e === "string" ? e : (e.message || String(e)) } : null;
+                try { return fn(p); } finally { portError = null; }
+              };
+              wrapped.set(fn, w);
+              return addListener.call(od, w);
+            });
+            define(od, "removeListener", (fn) => { const w = wrapped.get(fn); wrapped.delete(fn); return od.removeListener.call(od, w || fn); });
+          }
+        } catch (e) { dbg("cannot wrap connectNative port: " + e); }
+        return port;
+      };
+    }
     adopt(native.runtime, add);
   }
   if (has(native, "action")) {
@@ -162,6 +224,7 @@
     };
     if (!has(a, "openPopup")) add.openPopup = ok();
     if (!has(a, "setBadgeTextColor")) add.setBadgeTextColor = ok();
+    if (!has(a, "getUserSettings")) add.getUserSettings = ok({ isOnToolbar: true });
     adopt(a, add);
   }
   if (has(native, "storage")) {
@@ -170,6 +233,34 @@
       if (has(st, area) && !has(st[area], "setAccessLevel")) adopt(st[area], { setAccessLevel: ok() });
     }
     adopt(st, has(st, "managed") ? {} : { managed: { get: ok({}), onChanged: ev() } });
+  }
+  if (has(native, "tabs")) {
+    const add = {};
+    if (!has(native.tabs, "group")) add.group = no("tabs.group");
+    if (!has(native.tabs, "ungroup")) add.ungroup = ok();
+    if (!has(native.tabs, "highlight")) add.highlight = ok();
+    adopt(native.tabs, add);
+  }
+  if (has(native, "i18n") && !has(native.i18n, "detectLanguage")) adopt(native.i18n, { detectLanguage: ok({ isReliable: false, languages: [] }) });
+  for (const k of ["contextMenus", "menus"]) {
+    if (!has(native, k)) continue;
+    const add = {};
+    if (!has(native[k], "ContextType")) add.ContextType = enumProxy();
+    if (!has(native[k], "ItemType")) add.ItemType = enumProxy();
+    adopt(native[k], add);
+  }
+  // alarms.create(name, info, callback): the callback form is Chrome's, WebKit only takes the promise form.
+  if (has(native, "alarms") && native.alarms.create) {
+    const al = native.alarms;
+    const create = al.create;
+    adopt(al, {
+      create: (...a) => {
+        const cb = typeof a[a.length - 1] === "function" ? a.pop() : null;
+        const r = create.apply(al, a);
+        if (cb) { const done = () => { try { cb(); } catch (e) {} }; Promise.resolve(r).then(done, done); }
+        return r;
+      },
+    });
   }
   // Every other native namespace (tabs, webNavigation, ...) gets the same fix-up, for its missing events.
   for (const k of natives) {

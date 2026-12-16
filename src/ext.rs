@@ -251,41 +251,62 @@ fn prepare(dir: &Path, access: &SiteAccess) {
     if changed {
         if let Ok(out) = serde_json::to_vec_pretty(&m) { write_atomic(&mpath, &out); }
     }
-    // Extension UI pages (popup, options) get the same shim before their own scripts.
-    let pages = [
+    // Every page of the extension gets the same shim before its own scripts: the popup and options pages,
+    // but also onboarding, approval and MV2 background pages, which the manifest doesn't always name.
+    // (Phantom's onboarding.html rendered nothing without it.) The ones the manifest names get it
+    // whatever they look like; other files only when they are whole documents, not HTML fragments
+    // a script reads as text.
+    let named: Vec<std::path::PathBuf> = [
         m.pointer("/action/default_popup"),
         m.pointer("/browser_action/default_popup"),
         m.pointer("/options_page"),
         m.pointer("/options_ui/page"),
         m.pointer("/side_panel/default_path"),
-    ];
-    let mut paths: Vec<PathBuf> = pages.into_iter().flatten().filter_map(|v| v.as_str())
-        .map(|page| dir.join(page.trim_start_matches('/').split(['?', '#']).next().unwrap_or(""))).collect();
-    // Every other HTML page too: Claude sets its side panel at run time (sidePanel.setOptions), so no manifest
-    // key names it, and without the shim that page has no sidePanel, tabGroups... and renders blank.
-    html_pages(dir, 0, &mut paths);
-    paths.sort();
-    paths.dedup();
-    for path in paths {
+        m.pointer("/background/page"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|v| v.as_str())
+    .map(|page| dir.join(page.trim_start_matches('/').split(['?', '#']).next().unwrap_or("")))
+    .collect();
+    for path in html_files(dir, 3) {
         let Ok(html) = std::fs::read_to_string(&path) else { continue };
-        if html.contains("hush-compat.js") {
+        if html.contains("hush-compat.js") || !(named.contains(&path) || is_document(&html)) {
             continue;
         }
         write_atomic(&path, with_shim_tag(&html, "<script src=\"/hush-compat.js\"></script>").as_bytes());
     }
-}
-
-fn html_pages(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(t) = e.file_type() else { continue };
-        if t.is_dir() && depth < 3 && e.file_name() != "node_modules" {
-            html_pages(&p, depth + 1, out);
-        } else if t.is_file() && p.extension().is_some_and(|x| x == "html" || x == "htm") {
-            out.push(p);
+    for path in named.iter().filter(|p| !html_files(dir, 3).contains(p)) {
+        let Ok(html) = std::fs::read_to_string(path) else { continue };
+        if !html.contains("hush-compat.js") {
+            write_atomic(path, with_shim_tag(&html, "<script src=\"/hush-compat.js\"></script>").as_bytes());
         }
     }
+}
+
+/// The .html files under `dir`, at most `depth` folders down, except Hush's own (`hush-*`).
+fn html_files(dir: &Path, depth: u32) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            if depth > 0 && !name.starts_with('.') && name != "node_modules" {
+                out.extend(html_files(&path, depth - 1));
+            }
+        } else if kind.is_file() && !name.starts_with("hush-") && !name.starts_with('.') && name.to_ascii_lowercase().ends_with(".html") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Whether `html` is a whole page (has a doctype, `<html>` or `<head>`) and not a fragment.
+fn is_document(html: &str) -> bool {
+    let l = html.to_ascii_lowercase();
+    l.contains("<!doctype") || l.contains("<html") || l.contains("<head")
 }
 
 /// Replace `path` with `bytes` all at once: a crash part way leaves the old file, never half a
@@ -935,6 +956,8 @@ pub fn perform_action(id: &str, tab: &HushTab) {
 /// The open side-panel popover, and the extension action whose popup web view it borrowed
 /// (if any). AppKit doesn't keep a shown popover alive by itself.
 struct Panel {
+    /// The extension whose page it shows.
+    id: String,
     pop: Retained<NSPopover>,
     action: Option<Retained<WKWebExtensionAction>>,
     _ui: Option<Retained<PanelUIDelegate>>,
@@ -1047,7 +1070,7 @@ fn show_panel(id: &str, web: &WKWebView, action: Option<&WKWebExtensionAction>) 
         pop.setAppearance(objc2_app_kit::NSAppearance::appearanceNamed(objc2_app_kit::NSAppearanceNameDarkAqua).as_deref());
         DELEGATE.with(|d| if let Some(d) = d.get() { pop.setDelegate(Some(ProtocolObject::from_ref(&**d))) });
         pop.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MaxY);
-        PANEL.with(|p| *p.borrow_mut() = Some(Panel { pop, action: action.map(|a| a.retain()), _ui: ui }));
+        PANEL.with(|p| *p.borrow_mut() = Some(Panel { id: id.to_string(), pop, action: action.map(|a| a.retain()), _ui: ui }));
     }
     true
 }
@@ -1226,6 +1249,16 @@ pub fn toggle_enabled(id: &str) {
 /// Unload extension `id`. Returns its place in the list of loaded ones.
 fn unload(id: &str) -> Option<usize> {
     let ctx = find(id)?;
+    // Close its side-panel popover first, without telling WebKit to close the popup: once the context is
+    // unloaded its action is gone, and `closePopup` on it from the popover's close callback crashed.
+    let panel = PANEL.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.as_ref().is_some_and(|x| x.id == id) { p.take() } else { None }
+    });
+    if let Some(panel) = panel {
+        panel.pop.setDelegate(None);
+        panel.pop.close();
+    }
     let at = LOADED.with(|l| l.borrow().iter().position(|x| x.id == id));
     if let Some(c) = controller() {
         unsafe { let _ = c.unloadExtensionContext_error(&ctx); }
@@ -1501,6 +1534,112 @@ print([
             "stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// Namespaces and members WebKit lacks are filled in, and only when it lacks them.
+    #[test]
+    fn compat_shim_adds_missing_namespaces_and_members() {
+        let jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc";
+        if !Path::new(jsc).exists() {
+            eprintln!("skipped: no jsc");
+            return;
+        }
+        let harness = r#"
+const ev = { addListener() {}, removeListener() {} };
+let created = null;
+let disconnect = null;
+const ownCommands = { getAll: () => "own" };
+const native = {
+  runtime: {
+    id: "ext", getManifest: () => ({ name: "N", version: "1.2", permissions: ["tabs"] }), onInstalled: ev,
+    lastError: null,
+    connectNative: () => ({
+      error: { message: "Specified native messaging host not found." },
+      onDisconnect: { addListener(f) { disconnect = f; }, removeListener() {} },
+    }),
+  },
+  alarms: { create(...a) { created = a; return Promise.resolve(); } },
+  tabs: { query() {}, highlight: () => "own highlight" },
+  i18n: { getMessage() {} },
+  contextMenus: { create() {}, ContextType: "own" },
+  scripting: { registerContentScripts() {} },
+  action: { setPopup() {} },
+  commands: ownCommands,
+};
+globalThis.chrome = native;
+__COMPAT__
+const c = globalThis.chrome;
+const out = [];
+out.push("commands-own=" + (c.commands === ownCommands));
+out.push("mgmt=" + JSON.stringify([c.management.getSelf.length >= 0, typeof c.management.uninstallSelf]));
+out.push("theme=" + typeof c.theme.update + typeof c.theme.reset);
+out.push("cookies=" + typeof c.cookies.getAll + typeof c.cookies.onChanged.addListener);
+out.push("privacy=" + typeof c.privacy.services.passwordSavingEnabled.get + typeof c.privacy.network.webRTCIPHandlingPolicy.set + typeof c.privacy.websites.thirdPartyCookiesAllowed.onChange.addListener);
+out.push("tabs=" + typeof c.tabs.group + typeof c.tabs.ungroup + c.tabs.highlight());
+out.push("detect=" + typeof c.i18n.detectLanguage);
+out.push("ctx=" + c.contextMenus.ContextType + "," + c.contextMenus.ItemType.CHECKBOX);
+out.push("worlds=" + c.scripting.ExecutionWorld.MAIN + c.scripting.StyleOrigin.USER);
+out.push("noreg=" + typeof c.scripting.registerContentScripts);
+out.push("settings-in=" + typeof c.action.getUserSettings);
+out.push("idle=" + typeof c.idle.queryState);
+const jobs = [
+  c.management.getSelf().then((s) => out.push("self=" + s.name + s.version + s.id)),
+  c.management.uninstallSelf().then(() => out.push("uninstall resolved"), (e) => out.push("uninstall rejected")),
+  c.cookies.getAll({}).then((x) => out.push("cookies=" + JSON.stringify(x))),
+  c.cookies.get({}).then((x) => out.push("cookie=" + x)),
+  c.cookies.set({}).then(() => out.push("set resolved"), () => out.push("set rejected")),
+  c.privacy.services.safeBrowsingEnabled.get({}).then((x) => out.push("priv=" + JSON.stringify(x))),
+  c.privacy.services.safeBrowsingEnabled.set({ value: true }).then(() => out.push("pset resolved"), () => out.push("pset rejected")),
+  c.action.getUserSettings().then((x) => out.push("userSettings=" + JSON.stringify(x))),
+  c.runtime.requestUpdateCheck().then((x) => out.push("update=" + x.status)),
+  c.idle.queryState(60).then((x) => out.push("idle=" + x)),
+  c.i18n.detectLanguage("hi").then((x) => out.push("lang=" + JSON.stringify(x))),
+  new Promise((done) => c.alarms.create("a", { delayInMinutes: 1 }, () => { out.push("alarm cb"); done(); })),
+];
+Promise.all(jobs).then(() => {
+  out.push("alarm args=" + JSON.stringify(created));
+  const port = c.runtime.connectNative("host");
+  port.onDisconnect.addListener((p) => out.push("lastError=" + (c.runtime.lastError && c.runtime.lastError.message)));
+  disconnect(port);
+  out.push("after=" + c.runtime.lastError);
+  print(out.join("\n"));
+});
+"#
+        .replace("__COMPAT__", COMPAT_JS);
+        let file = std::env::temp_dir().join(format!("hush-compat-test2-{}.js", std::process::id()));
+        std::fs::write(&file, harness).unwrap();
+        let out = std::process::Command::new(jsc).arg(&file).output().unwrap();
+        std::fs::remove_file(&file).ok();
+        let got = String::from_utf8_lossy(&out.stdout).to_string();
+        for want in [
+            "commands-own=true",
+            "theme=functionfunction",
+            "cookies=functionfunction",
+            "privacy=functionfunctionfunction",
+            "tabs=functionfunctionown highlight",
+            "detect=function",
+            "ctx=own,CHECKBOX",
+            "worlds=MAINUSER",
+            "settings-in=function",
+            "idle=function",
+            "self=N1.2ext",
+            "uninstall rejected",
+            "cookies=[]",
+            "cookie=null",
+            "set rejected",
+            r#"priv={"value":false,"levelOfControl":"not_controllable"}"#,
+            "pset rejected",
+            r#"userSettings={"isOnToolbar":true}"#,
+            "update=no_update",
+            "idle=active",
+            r#"lang={"isReliable":false,"languages":[]}"#,
+            "alarm cb",
+            r#"alarm args=["a",{"delayInMinutes":1}]"#,
+            "lastError=Specified native messaging host not found.",
+            "after=null",
+        ] {
+            assert!(got.lines().any(|l| l == want), "missing {want:?} in:\n{got}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 
     /// Content scripts an extension registers are cut down to the allowed sites by the shim.
@@ -1934,6 +2073,29 @@ setTimeout(tick, 0);
         }
         // Pinned: a change would lose every installed extension's storage.
         assert_eq!(stable_uuid("bfnaelmomeimhlpmgjnjophhpkkoljpa"), "CB776307-D36F-4DE6-8BB6-5AE711598643");
+    }
+
+    #[test]
+    fn every_page_of_an_extension_gets_the_shim() {
+        let d = ext("pages", r#"{"name": "P", "manifest_version": 2, "background": {"page": "bg.html", "persistent": true}, "browser_action": {"default_popup": "popup.html"}}"#, &[]);
+        let page = "<!doctype html><html><head><title>x</title></head><body>hi</body></html>";
+        for f in ["bg.html", "popup.html", "onboarding.html", "ui/deep/notification.HTML", "a/b/c/d/too-deep.html", "hush-own.html"] {
+            let p = d.0.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, page).unwrap();
+        }
+        // A fragment a script reads as text stays as it is, a manifest-named page doesn't have to look whole.
+        std::fs::write(d.0.join("fragment.html"), "<div>template</div>").unwrap();
+        prepare(&d.0, &SiteAccess { all: true, hosts: vec![] });
+        let has = |f: &str| std::fs::read_to_string(d.0.join(f)).unwrap().contains("hush-compat.js");
+        assert!(has("bg.html") && has("popup.html") && has("onboarding.html") && has("ui/deep/notification.HTML"));
+        assert!(!has("fragment.html") && !has("a/b/c/d/too-deep.html") && !has("hush-own.html"));
+        // Idempotent: a second run adds nothing.
+        let before = std::fs::read_to_string(d.0.join("onboarding.html")).unwrap();
+        prepare(&d.0, &SiteAccess { all: true, hosts: vec![] });
+        assert_eq!(std::fs::read_to_string(d.0.join("onboarding.html")).unwrap(), before);
+        assert_eq!(before.matches("hush-compat.js").count(), 1);
+        assert!(before.starts_with("<!doctype html><html><head><script src=\"/hush-compat.js\"></script>"));
     }
 
     #[test]
