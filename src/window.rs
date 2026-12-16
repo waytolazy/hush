@@ -1067,6 +1067,9 @@ impl HushWindow {
             let Some(url) = req.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()) else {
                 return WKNavigationActionPolicy::Allow;
             };
+            if let Some(p) = self.chrome_extension_nav(wv, action, &url) {
+                return p;
+            }
             let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
             if !matches!(scheme.as_str(), "http" | "https" | "about" | "blob" | "data" | "hush" | "file" | "webkit-extension" | "javascript") {
                 // mailto:, tel:, zoommtg:, etc. go to the system, but only for a user-clicked
@@ -1166,6 +1169,38 @@ impl HushWindow {
             }
         }
         WKNavigationActionPolicy::Allow
+    }
+
+    /// A navigation (or redirect) to `chrome-extension://<id>/…`, which is what sign-in providers send the browser
+    /// back to. Hush's extension pages are `webkit-extension://<id>/…`, so a top-level one is loaded as that when
+    /// the page may go there (see `ext::webkit_url_for`). Any other is refused: no other app can open it.
+    fn chrome_extension_nav(&self, wv: &WKWebView, action: &WKNavigationAction, url: &str) -> Option<WKNavigationActionPolicy> {
+        if !url.get(..17).is_some_and(|s| s.eq_ignore_ascii_case("chrome-extension:")) {
+            return None;
+        }
+        let mapped = (|| unsafe {
+            if self.is_private() || !action.targetFrame()?.isMainFrame() {
+                return None;
+            }
+            // A navigation Hush itself started has no origin behind it (address bar, a tab an extension opened);
+            // one a page started, by script, link or redirect chain, has that page's.
+            let o = action.sourceFrame()?.securityOrigin();
+            let initiator = match o.protocol().to_string().as_str() {
+                "" => None,
+                p @ ("http" | "https") => Some(format!("{p}://{}", o.host())),
+                _ => return None,
+            };
+            crate::ext::webkit_url_for(url, initiator.as_deref())
+        })();
+        if let (Some(mapped), Some((_, tab))) = (mapped, self.tab_for(wv)) {
+            let weak = objc2::rc::Weak::from(self);
+            let block = RcBlock::new(move |_t: ptr::NonNull<NSTimer>| {
+                if let Some(w) = weak.load() { w.load_in_tab(&tab, &mapped); }
+            });
+            // Not while the web view is waiting on this decision: loading it replaces the web view.
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.0, false, &block) };
+        }
+        Some(WKNavigationActionPolicy::Cancel)
     }
 
     fn load_failed(&self, wv: &WKWebView, err: &NSError) {
@@ -1436,6 +1471,7 @@ impl HushWindow {
         if cmd == sel!(insertNewline:) {
             let typed = self.ivars().url_field.get().unwrap().stringValue().to_string();
             let url = sv.selected_url().unwrap_or_else(|| urlutil::input_to_url(&typed));
+            let url = crate::ext::address_bar_url(&url, self.is_private());
             let new_tab = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command);
             self.hide_suggest();
             if new_tab { self.open_in_new_tab(&url, true) } else { self.load_in_active(&url) }

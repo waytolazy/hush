@@ -990,6 +990,33 @@ pub fn config_for_url(url: &str) -> Option<Retained<objc2_web_kit::WKWebViewConf
     unsafe { ctrl.extensionContextForURL(&u)?.webViewConfiguration() }
 }
 
+/// `chrome-extension://<id>/…` as that extension's `webkit-extension://` URL, when it is installed, loaded and
+/// enabled. `initiator` is the origin of the web page that started the navigation, None when Hush did (address
+/// bar, a tab an extension opened). Then any page of the extension may open; a web page gets only what the
+/// extension's web_accessible_resources list for its origin.
+pub fn webkit_url_for(url: &str, initiator: Option<&str>) -> Option<String> {
+    let (id, rest) = crate::extnav::parse(url)?;
+    let mapped = crate::extnav::to_webkit(url)?;
+    let ctx = find(&id)?;
+    if chrome_id_of(&ctx).as_deref() != Some(&id) || store::settings().disabled_extensions.contains(&id) {
+        return None;
+    }
+    if let Some(origin) = initiator {
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ext_dir().join(&id).join("manifest.json")).ok()?).ok()?;
+        if !crate::extnav::web_accessible(&manifest, &crate::extnav::clean_path(rest)?, origin) {
+            return None;
+        }
+    }
+    Some(mapped)
+}
+
+/// What the address bar loads for `url`: a `chrome-extension://` page of a loaded extension becomes its
+/// `webkit-extension://` page (not in a private window, which has no extensions).
+pub fn address_bar_url(url: &str, private: bool) -> String {
+    if private { return url.to_string() }
+    webkit_url_for(url, None).unwrap_or_else(|| url.to_string())
+}
+
 /// Dev: print the state of an extension's popup web view (or the open side-panel popover).
 pub fn debug_popup(id: &str, tab: &HushTab) {
     let Some(ctx) = find(id) else { return };

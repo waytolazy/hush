@@ -2,6 +2,7 @@ mod app;
 mod bench;
 mod bookmarkbar;
 mod ext;
+mod extnav;
 mod favicon;
 mod identity;
 mod import;

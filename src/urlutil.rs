@@ -31,7 +31,7 @@ pub fn input_to_url(input: &str) -> String {
         return search_url(s);
     }
     let lower = s.to_ascii_lowercase();
-    for p in ["http://", "https://", "file://", "about:", "hush://", "data:", "blob:"] {
+    for p in ["http://", "https://", "file://", "about:", "hush://", "data:", "blob:", "chrome-extension://"] {
         if lower.starts_with(p) {
             return s.into();
         }
@@ -321,6 +321,7 @@ mod tests {
         assert_eq!(input_to_url("github.com"), "https://github.com");
         assert_eq!(input_to_url("localhost:3000/x"), "http://localhost:3000/x");
         assert_eq!(input_to_url("http://x.com"), "http://x.com");
+        assert_eq!(input_to_url("chrome-extension://abc/x.html"), "chrome-extension://abc/x.html");
         assert_eq!(input_to_url("rust lang"), "https://duckduckgo.com/?q=rust+lang");
         assert_eq!(input_to_url("hello"), "https://duckduckgo.com/?q=hello");
         assert_eq!(input_to_url("1.5"), "https://duckduckgo.com/?q=1.5");
