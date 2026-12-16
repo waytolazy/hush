@@ -3,6 +3,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Once;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -17,7 +18,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSArray, NSError, NSKeyValueObservingOptions, NSNotification,
-    NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
+    NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURLRequest, NSURLRequestCachePolicy, NSURL,
 };
 use objc2_web_kit::{
     WKContentWorld, WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKMediaCaptureType, WKNavigation,
@@ -40,6 +41,8 @@ const KVO_KEYS: [&str; 6] = ["title", "URL", "loading", "estimatedProgress", "ca
 const TOP_H: f64 = 30.0;
 const BAR_H: f64 = 30.0;
 const INSET: f64 = 3.0;
+/// Pause in typing before the address bar queries history for suggestions.
+const SUGGEST_DEBOUNCE: f64 = 0.07;
 
 #[derive(Default)]
 pub struct WinIvars {
@@ -70,6 +73,7 @@ pub struct WinIvars {
     closed: RefCell<Vec<(String, Option<Retained<AnyObject>>)>>,
     url_editing: Cell<bool>,
     typed: RefCell<String>,
+    suggest_timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
 define_class!(
@@ -142,7 +146,8 @@ define_class!(
         fn response_download(&self, _wv: &WKWebView, _r: &WKNavigationResponse, d: &WKDownload) { crate::app::track_download(d); }
 
         #[unsafe(method(webView:didCommitNavigation:))]
-        fn did_commit(&self, wv: &WKWebView, _n: Option<&WKNavigation>) {
+        fn did_commit(&self, wv: &WKWebView, n: Option<&WKNavigation>) {
+            crate::bench::on_commit(wv);
             if let Some((_, tab)) = self.tab_for(wv) {
                 let url = webview_url(wv);
                 // The header can't be changed, but a <meta name="referrer"> overrides it (isolated world).
@@ -154,7 +159,11 @@ define_class!(
                 let host = urlutil::host_of(&url);
                 *tab.ivars().favicon.borrow_mut() = crate::favicon::cached(&host);
                 *tab.ivars().url.borrow_mut() = url.clone();
-                if !self.ivars().private.get() {
+                // Our own error / warning page for this URL is not a visit to it.
+                let sim = tab.ivars().simulated.borrow_mut().take();
+                let simulated = matches!((&sim, n), (Some(s), Some(n)) if ptr::eq(&**s, n));
+                tab.ivars().on_simulated.set(simulated);
+                if !self.ivars().private.get() && !simulated {
                     let title = unsafe { wv.title() }.map(|t| t.to_string()).unwrap_or_default();
                     store::record_visit(&url, &title);
                 }
@@ -164,27 +173,30 @@ define_class!(
 
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, wv: &WKWebView, _n: Option<&WKNavigation>) {
+            crate::bench::on_finish(wv);
             if let Some((_, tab)) = self.tab_for(wv) {
                 *tab.ivars().upgraded.borrow_mut() = None;
-                self.load_favicon(&tab, wv);
+                if !tab.ivars().on_simulated.get() { self.load_favicon(&tab, wv); }
             }
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn did_fail_provisional(&self, wv: &WKWebView, _n: Option<&WKNavigation>, err: &NSError) {
+            crate::bench::on_fail(wv, err);
             self.load_failed(wv, err);
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn did_fail(&self, wv: &WKWebView, _n: Option<&WKNavigation>, err: &NSError) {
+            crate::bench::on_fail(wv, err);
             self.load_failed(wv, err);
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_died(&self, wv: &WKWebView) {
             // Reload the tab if it is visible; otherwise it reloads on next activation.
-            if let Some((i, _)) = self.tab_for(wv) {
-                if i == self.ivars().active.get() { unsafe { wv.reload() }; }
+            if let Some((i, tab)) = self.tab_for(wv) {
+                if i == self.ivars().active.get() { unsafe { wv.reload() }; } else { tab.ivars().needs_reload.set(true); }
             }
         }
     }
@@ -319,13 +331,13 @@ define_class!(
         fn observe(&self, key: Option<&NSString>, obj: Option<&AnyObject>, _change: Option<&AnyObject>, _ctx: *mut c_void) {
             let (Some(key), Some(obj)) = (key, obj) else { return };
             let Ok(wv) = obj.downcast_ref::<WKWebView>().ok_or(()) else { return };
-            let Some((_, tab)) = self.tab_for(wv) else { return };
+            let Some((i, tab)) = self.tab_for(wv) else { return };
             let key = key.to_string();
             unsafe {
                 match key.as_str() {
                     "title" => {
                         let t = wv.title().map(|t| t.to_string()).unwrap_or_default();
-                        if !self.ivars().private.get() { store::update_title(&tab.url(), &t); }
+                        if !self.ivars().private.get() && !tab.ivars().on_simulated.get() { store::update_title(&tab.url(), &t); }
                         *tab.ivars().title.borrow_mut() = t;
                     }
                     "URL" => {
@@ -334,10 +346,12 @@ define_class!(
                     }
                     "loading" => tab.ivars().loading.set(wv.isLoading()),
                     "estimatedProgress" => {
-                        // Progress ticks often: only touch the progress line and the strip.
-                        tab.ivars().progress.set(wv.estimatedProgress());
-                        if self.active_tab().map(|t| ptr::eq(&*t, &*tab)).unwrap_or(false) { self.layout_progress(); }
-                        self.ivars().strip.get().unwrap().setNeedsDisplay(true);
+                        // Ticks often: skip tiny steps, and repaint only this tab (and the line, if it is the active one).
+                        let p = wv.estimatedProgress();
+                        if (p - tab.ivars().progress.get()).abs() < 0.05 && p != 0.0 && p != 1.0 { return; }
+                        tab.ivars().progress.set(p);
+                        if i == self.ivars().active.get() { self.layout_progress(); }
+                        self.ivars().strip.get().unwrap().invalidate_tab(i);
                         return;
                     }
                     _ => {}
@@ -522,6 +536,7 @@ fn set_icon(b: &NSButton, symbol: &str, size: f64, color: u32) {
 
 impl HushWindow {
     pub fn new(mtm: MainThreadMarker, private: bool) -> Retained<Self> {
+        watch_memory_pressure();
         let this = Self::alloc(mtm).set_ivars(WinIvars::default());
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.ivars().private.set(private);
@@ -775,15 +790,18 @@ impl HushWindow {
 
     pub fn insert_tab(&self, url: &str, title: &str, at: Option<usize>) -> Retained<HushTab> {
         let tab = HushTab::new(self.mtm(), self, url, title);
+        let mut shifted = false;
         {
             let mut tabs = self.ivars().tabs.borrow_mut();
             let i = at.unwrap_or(tabs.len()).min(tabs.len());
             tabs.insert(i, tab.clone());
             let a = self.ivars().active.get();
-            if tabs.len() > 1 && i <= a { self.ivars().active.set(a + 1); }
+            if tabs.len() > 1 && i <= a { self.ivars().active.set(a + 1); shifted = true; }
         }
         crate::ext::tab_opened(&tab);
-        self.ivars().strip.get().unwrap().setNeedsDisplay(true);
+        let strip = self.ivars().strip.get().unwrap();
+        // A tab opened before the active one pushes it right, maybe out of view.
+        if shifted { strip.reveal_active(); } else { strip.setNeedsDisplay(true); }
         tab
     }
 
@@ -813,6 +831,8 @@ impl HushWindow {
         if let Some(p) = &prev {
             if !ptr::eq(&**p, &*tab) {
                 if let Some(wv) = p.webview() { wv.removeFromSuperview(); }
+                // The idle clock of the tab being left starts now, not when it was last selected.
+                p.ivars().last_active.set(now_secs());
             }
         }
         self.ivars().active.set(i);
@@ -822,6 +842,11 @@ impl HushWindow {
             self.load_in_tab(&tab, if u.is_empty() { urlutil::NEWTAB } else { &u });
         }
         let wv = self.ensure_webview(&tab, None);
+        // Its web process died in the background: bring the page back now.
+        if tab.ivars().needs_reload.replace(false) && unsafe { wv.reload() }.is_none() {
+            let u = tab.url();
+            if !u.is_empty() { self.load_in_tab(&tab, &u); }
+        }
         let content = self.ivars().content.get().unwrap();
         wv.setFrame(content.bounds());
         if unsafe { wv.superview() }.is_none() {
@@ -830,7 +855,7 @@ impl HushWindow {
         tab.ivars().last_active.set(now_secs());
         self.hide_find();
         self.sync_toolbar();
-        self.ivars().strip.get().unwrap().setNeedsDisplay(true);
+        self.ivars().strip.get().unwrap().reveal_active();
         if tab.is_newtab() {
             self.focus_url();
         } else {
@@ -880,6 +905,9 @@ impl HushWindow {
         }
         wv.removeFromSuperview();
         tab.ivars().loading.set(false);
+        tab.ivars().needs_reload.set(false);
+        *tab.ivars().simulated.borrow_mut() = None;
+        tab.ivars().on_simulated.set(false);
         state
     }
 
@@ -914,8 +942,9 @@ impl HushWindow {
         }
         let a = self.ivars().active.get();
         if i < a {
+            // The active tab moved one slot left: it may have slid out of view.
             self.ivars().active.set(a - 1);
-            self.ivars().strip.get().unwrap().setNeedsDisplay(true);
+            self.ivars().strip.get().unwrap().reveal_active();
         } else if i == a {
             self.ivars().active.set(usize::MAX);
             self.activate(i.min(n - 1));
@@ -982,6 +1011,7 @@ impl HushWindow {
 
     pub fn load_in_tab(&self, tab: &HushTab, url: &str) {
         *tab.ivars().url.borrow_mut() = url.to_string();
+        tab.ivars().needs_reload.set(false);
         // Extension pages need their extension's own configuration.
         let ext_cfg = crate::ext::config_for_url(url);
         if ext_cfg.is_some() {
@@ -1100,6 +1130,7 @@ impl HushWindow {
                 let mut target = urlutil::strip_tracking(&url);
                 let base = target.clone().unwrap_or_else(|| url.clone());
                 let host = urlutil::host_of(&base);
+                let mut upgrading = false;
                 if base.starts_with("http://") {
                     let last = tab.as_ref().and_then(|t| t.ivars().upgraded.borrow().clone());
                     let may = crate::privacy::should_upgrade(&base);
@@ -1107,6 +1138,7 @@ impl HushWindow {
                         urlutil::HttpNav::Upgrade(up) => {
                             if let Some(t) = &tab { *t.ivars().upgraded.borrow_mut() = Some(up.clone()); }
                             target = Some(up);
+                            upgrading = true;
                         }
                         urlutil::HttpNav::Warn => {
                             if let Some(t) = &tab { self.show_http_warning(t, wv, &base); }
@@ -1119,7 +1151,14 @@ impl HushWindow {
                 if let Some(t) = target {
                     if t != url {
                         if let Some(u) = NSURL::URLWithString(&NSString::from_str(&t)) {
-                            wv.loadRequest(&NSURLRequest::requestWithURL(&u));
+                            // A host with nothing listening on https can hold the connection for a minute
+                            // before the http fallback gets its turn.
+                            let req = if upgrading {
+                                NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(&u, NSURLRequestCachePolicy::UseProtocolCachePolicy, 10.0)
+                            } else {
+                                NSURLRequest::requestWithURL(&u)
+                            };
+                            wv.loadRequest(&req);
                             return WKNavigationActionPolicy::Cancel;
                         }
                     }
@@ -1153,12 +1192,7 @@ impl HushWindow {
             return;
         }
         let msg = err.localizedDescription().to_string();
-        let html = crate::app::error_page(&failing, &msg);
-        if let Some(u) = NSURL::URLWithString(&NSString::from_str(&failing)) {
-            unsafe {
-                wv.loadSimulatedRequest_responseHTMLString(&NSURLRequest::requestWithURL(&u), &NSString::from_str(&html));
-            }
-        }
+        self.load_simulated(&tab, wv, &failing, &crate::app::error_page(&failing, &msg));
     }
 
     /// HTTPS-Only: show a warning page for `http_url` instead of loading it insecurely.
@@ -1166,10 +1200,14 @@ impl HushWindow {
         *tab.ivars().http_warning.borrow_mut() = Some(http_url.to_string());
         *tab.ivars().upgraded.borrow_mut() = None;
         tab.ivars().showing_warning.set(true);
-        let html = crate::app::https_warning_page(http_url);
-        if let Some(u) = NSURL::URLWithString(&NSString::from_str(http_url)) {
-            unsafe { wv.loadSimulatedRequest_responseHTMLString(&NSURLRequest::requestWithURL(&u), &NSString::from_str(&html)) };
-        }
+        self.load_simulated(tab, wv, http_url, &crate::app::https_warning_page(http_url));
+    }
+
+    /// Show `html` as if it were `url` (error and warning pages). `did_commit` keeps these out of history.
+    fn load_simulated(&self, tab: &HushTab, wv: &WKWebView, url: &str, html: &str) {
+        let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) else { return };
+        let nav = unsafe { wv.loadSimulatedRequest_responseHTMLString(&NSURLRequest::requestWithURL(&u), &NSString::from_str(html)) };
+        *tab.ivars().simulated.borrow_mut() = Some(nav);
     }
 
     fn load_favicon(&self, tab: &HushTab, wv: &WKWebView) {
@@ -1179,6 +1217,10 @@ impl HushWindow {
             return;
         }
         let host = urlutil::host_of(&url);
+        // A recent icon is already on disk, or this host has none: skip the script and the request.
+        if crate::favicon::fresh(&host) || crate::favicon::failed(&host) {
+            return;
+        }
         let page_url = url.clone();
         let id = tab.ivars().id;
         let weak = objc2::rc::Weak::from(self);
@@ -1231,7 +1273,7 @@ impl HushWindow {
             iv.url_field.get().unwrap().setStringValue(&NSString::from_str(&urlutil::display_url(&tab.url())));
         }
         let url = tab.url();
-        let bookmarked = store::bookmarks().contains_url(&url);
+        let bookmarked = store::with_bookmarks(|b| b.contains_url(&url));
         let star = iv.star.get().unwrap();
         set_icon(star, if bookmarked { "star.fill" } else { "star" }, 13.0, if bookmarked { c::ACCENT } else { c::ICON });
         star.setHidden(tab.is_newtab());
@@ -1308,26 +1350,50 @@ impl HushWindow {
             self.hide_suggest();
             return;
         }
-        let mut rows = vec![];
-        let first = urlutil::input_to_url(q);
-        if first.starts_with(urlutil::SEARCH) {
-            rows.push(Row { icon: "magnifyingglass", title: q.to_string(), detail: "DuckDuckGo".into(), url: first });
-        } else if first.starts_with(urlutil::PRIVATE_SEARCH) {
-            rows.push(Row { icon: "magnifyingglass", title: q.to_string(), detail: "Private search".into(), url: first });
-        } else {
-            rows.push(Row { icon: "globe", title: q.to_string(), detail: String::new(), url: first });
-        }
-        if !self.is_private() {
-            for s in store::suggest(q, 6) {
-                let title = if s.title.is_empty() { s.url.clone() } else { s.title.clone() };
-                let detail = s.url.split_once("://").map(|x| x.1).unwrap_or(&s.url).trim_end_matches('/').to_string();
-                rows.push(Row { icon: "favicon", title, detail, url: s.url });
-            }
-        }
+        // The typed text is the first row at once; the history rows (a database query) follow a pause
+        // in typing, and the ones from the last query stay until then.
         let sv = self.ivars().suggest.get().unwrap();
-        sv.set_rows(rows);
+        let mut rows = vec![typed_row(q)];
+        if !sv.isHidden() { rows.extend(sv.ivars().rows.borrow().iter().skip(1).cloned()); }
+        self.show_suggestions(rows, false);
+        self.cancel_history_lookup();
+        if !self.is_private() {
+            let weak = objc2::rc::Weak::from(self);
+            let block = RcBlock::new(move |_t: ptr::NonNull<NSTimer>| {
+                if let Some(w) = weak.load() { w.history_suggestions(); }
+            });
+            *self.ivars().suggest_timer.borrow_mut() =
+                Some(unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(SUGGEST_DEBOUNCE, false, &block) });
+        }
+    }
+
+    /// The history rows for what is typed, once typing pauses. The first row stays.
+    fn history_suggestions(&self) {
+        let sv = self.ivars().suggest.get().unwrap();
+        let text = self.ivars().typed.borrow().clone();
+        let q = text.trim();
+        if sv.isHidden() || q.is_empty() {
+            return;
+        }
+        let mut rows = vec![typed_row(q)];
+        for s in store::suggest(q, 6) {
+            let title = if s.title.is_empty() { s.url.clone() } else { s.title.clone() };
+            let detail = s.url.split_once("://").map(|x| x.1).unwrap_or(&s.url).trim_end_matches('/').to_string();
+            rows.push(Row { icon: "favicon", title, detail, url: s.url });
+        }
+        // The user may have moved the selection since the last keystroke: it stays where they put it.
+        self.show_suggestions(rows, true);
+    }
+
+    fn show_suggestions(&self, rows: Vec<Row>, keep_selection: bool) {
+        let sv = self.ivars().suggest.get().unwrap();
+        sv.set_rows(rows, keep_selection);
         sv.setHidden(false);
         self.layout_suggest();
+    }
+
+    fn cancel_history_lookup(&self) {
+        if let Some(t) = self.ivars().suggest_timer.borrow_mut().take() { t.invalidate(); }
     }
 
     fn layout_suggest(&self) {
@@ -1344,6 +1410,7 @@ impl HushWindow {
     }
 
     fn hide_suggest(&self) {
+        self.cancel_history_lookup();
         if let Some(sv) = self.ivars().suggest.get() { sv.setHidden(true); }
     }
 
@@ -1494,31 +1561,127 @@ impl HushWindow {
     pub fn discard_idle(&self, idle_secs: f64) {
         let now = now_secs();
         for t in self.tabs() {
-            let Some(wv) = t.webview() else { continue };
-            if self.active_tab().map(|a| ptr::eq(&*a, &*t)).unwrap_or(false) || t.ivars().loading.get() {
-                continue;
+            if now - t.ivars().last_active.get() >= idle_secs { self.discard_if_quiet(&t); }
+        }
+    }
+
+    /// The system is short of memory: free the web processes of the background tabs unused the longest.
+    /// A warning takes the older half of those idle for 2 minutes, critical every one idle for 30 seconds.
+    pub fn memory_pressure(&self, critical: bool) {
+        let now = now_secs();
+        let active = self.active_index();
+        let tabs: Vec<_> = self.tabs().into_iter().enumerate().filter(|(i, t)| *i != active && t.webview().is_some()).map(|x| x.1).collect();
+        let idle: Vec<f64> = tabs.iter().map(|t| now - t.ivars().last_active.get()).collect();
+        let (min_idle, max) = if critical {
+            (30.0, tabs.len())
+        } else {
+            (120.0, idle.iter().filter(|&&s| s >= 120.0).count().div_ceil(2))
+        };
+        for i in pressure_victims(&idle, min_idle, max) { self.discard_if_quiet(&tabs[i]); }
+    }
+
+    /// Discard a background tab unless it is loading, playing media or using the camera or microphone.
+    fn discard_if_quiet(&self, t: &Retained<HushTab>) {
+        let Some(wv) = t.webview() else { return };
+        if self.active_tab().map(|a| ptr::eq(&*a, &**t)).unwrap_or(false) || t.ivars().loading.get() {
+            return;
+        }
+        let weak_self = objc2::rc::Weak::from(self);
+        let weak_tab = objc2::rc::Weak::from(&**t);
+        let block = RcBlock::new(move |state: objc2_web_kit::WKMediaPlaybackState| {
+            if state == objc2_web_kit::WKMediaPlaybackState::None || state == objc2_web_kit::WKMediaPlaybackState::Paused {
+                if let (Some(w), Some(t)) = (weak_self.load(), weak_tab.load()) { w.discard(&t); }
             }
-            if now - t.ivars().last_active.get() < idle_secs {
-                continue;
+        });
+        unsafe {
+            if wv.cameraCaptureState() != objc2_web_kit::WKMediaCaptureState::None
+                || wv.microphoneCaptureState() != objc2_web_kit::WKMediaCaptureState::None {
+                return;
             }
-            // Don't discard tabs playing media or using camera/mic.
-            let weak_self = objc2::rc::Weak::from(self);
-            let weak_tab = objc2::rc::Weak::from(&*t);
-            let block = RcBlock::new(move |state: objc2_web_kit::WKMediaPlaybackState| {
-                if state == objc2_web_kit::WKMediaPlaybackState::None || state == objc2_web_kit::WKMediaPlaybackState::Paused {
-                    if let (Some(w), Some(t)) = (weak_self.load(), weak_tab.load()) { w.discard(&t); }
-                }
-            });
-            unsafe {
-                if wv.cameraCaptureState() != objc2_web_kit::WKMediaCaptureState::None
-                    || wv.microphoneCaptureState() != objc2_web_kit::WKMediaCaptureState::None {
-                    continue;
-                }
-                wv.requestMediaPlaybackStateWithCompletionHandler(&block);
-            }
+            wv.requestMediaPlaybackStateWithCompletionHandler(&block);
         }
     }
 }
 
+/// The first suggestion: what was typed, as a search or as a page.
+fn typed_row(q: &str) -> Row {
+    let first = urlutil::input_to_url(q);
+    if first.starts_with(urlutil::SEARCH) {
+        Row { icon: "magnifyingglass", title: q.to_string(), detail: "DuckDuckGo".into(), url: first }
+    } else if first.starts_with(urlutil::PRIVATE_SEARCH) {
+        Row { icon: "magnifyingglass", title: q.to_string(), detail: "Private search".into(), url: first }
+    } else {
+        Row { icon: "globe", title: q.to_string(), detail: String::new(), url: first }
+    }
+}
+
+/// Memory pressure: which background tabs to discard. `idle[i]` is how long tab `i` has gone unused;
+/// only tabs idle for at least `min_idle` seconds qualify, the longest idle first, at most `max` of them.
+fn pressure_victims(idle: &[f64], min_idle: f64, max: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..idle.len()).filter(|&i| idle[i] >= min_idle).collect();
+    v.sort_by(|&a, &b| idle[b].total_cmp(&idle[a]));
+    v.truncate(max);
+    v
+}
+
+// libdispatch lives in libSystem; no crate we depend on wraps its memory-pressure source.
+extern "C" {
+    static _dispatch_source_type_memorypressure: u8;
+    static _dispatch_main_q: u8;
+    fn dispatch_source_create(kind: *const u8, handle: usize, mask: usize, queue: *const u8) -> *mut c_void;
+    fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
+    fn dispatch_source_set_event_handler_f(source: *mut c_void, handler: extern "C" fn(*mut c_void));
+    fn dispatch_source_get_data(source: *mut c_void) -> usize;
+    fn dispatch_resume(object: *mut c_void);
+}
+const MEMORYPRESSURE_WARN: usize = 0x02;
+const MEMORYPRESSURE_CRITICAL: usize = 0x04;
+
+/// Runs on the main queue, so on the main thread. The context is the source itself.
+extern "C" fn on_memory_pressure(source: *mut c_void) {
+    let critical = unsafe { dispatch_source_get_data(source) } & MEMORYPRESSURE_CRITICAL != 0;
+    for w in crate::app::windows() { w.memory_pressure(critical); }
+}
+
+/// Ask the system to tell us when memory runs short, once per process.
+fn watch_memory_pressure() {
+    static START: Once = Once::new();
+    START.call_once(|| unsafe {
+        let src = dispatch_source_create(
+            ptr::addr_of!(_dispatch_source_type_memorypressure), 0, MEMORYPRESSURE_WARN | MEMORYPRESSURE_CRITICAL, ptr::addr_of!(_dispatch_main_q));
+        if src.is_null() { return; }
+        dispatch_set_context(src, src);
+        dispatch_source_set_event_handler_f(src, on_memory_pressure);
+        dispatch_resume(src);
+    });
+}
+
 #[allow(dead_code)]
 fn _unused(_: &NSResponder, _: &NSMenu) {}
+
+#[cfg(test)]
+mod tests {
+    use super::pressure_victims;
+
+    #[test]
+    fn longest_idle_go_first() {
+        assert_eq!(pressure_victims(&[200.0, 900.0, 500.0], 120.0, 10), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn recently_used_tabs_stay() {
+        assert_eq!(pressure_victims(&[5.0, 900.0, 60.0], 120.0, 10), vec![1]);
+    }
+
+    #[test]
+    fn at_most_max() {
+        assert_eq!(pressure_victims(&[300.0, 900.0, 500.0, 400.0], 120.0, 2), vec![1, 2]);
+    }
+
+    #[test]
+    fn nothing_to_discard() {
+        assert!(pressure_victims(&[], 30.0, 5).is_empty());
+        assert!(pressure_victims(&[1.0, 2.0], 30.0, 5).is_empty());
+        assert!(pressure_victims(&[900.0], 30.0, 0).is_empty());
+    }
+}

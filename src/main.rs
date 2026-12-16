@@ -1,4 +1,5 @@
 mod app;
+mod bench;
 mod bookmarkbar;
 mod ext;
 mod favicon;
@@ -14,5 +15,6 @@ mod urlutil;
 mod window;
 
 fn main() {
+    bench::mark_start();
     app::run();
 }

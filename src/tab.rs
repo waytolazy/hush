@@ -9,7 +9,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::NSImage;
 use objc2_foundation::{MainThreadMarker, NSError, NSString, NSURL};
-use objc2_web_kit::{WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow, WKWebView};
+use objc2_web_kit::{WKNavigation, WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow, WKWebView};
 
 use crate::window::HushWindow;
 
@@ -31,6 +31,12 @@ pub struct TabIvars {
     pub showing_warning: Cell<bool>,
     /// Main-frame response URL whose `Referrer-Policy` header is weak; the floor is added when it commits.
     pub weak_referrer: RefCell<Option<String>>,
+    /// The web process died while the tab was in the background: reload it when it is selected.
+    pub needs_reload: Cell<bool>,
+    /// Navigation of our own error / HTTPS-warning page, until it commits.
+    pub simulated: RefCell<Option<Retained<WKNavigation>>>,
+    /// The committed page is one of those: not a visit, so no history, title or favicon for it.
+    pub on_simulated: Cell<bool>,
 }
 
 define_class!(
@@ -155,6 +161,9 @@ impl HushTab {
             http_warning: RefCell::new(None),
             showing_warning: Cell::new(false),
             weak_referrer: RefCell::new(None),
+            needs_reload: Cell::new(false),
+            simulated: RefCell::new(None),
+            on_simulated: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }

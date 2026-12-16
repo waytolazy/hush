@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::ptr;
 
 use block2::RcBlock;
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::rc::{Allocated, Retained, Weak};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
@@ -38,6 +38,8 @@ pub fn safari_ua_suffix() -> String {
     }).clone())
 }
 const IDLE_DISCARD_SECS: f64 = 20.0 * 60.0;
+/// The longest the first pages of a launch wait for the enabled extensions to load.
+const EXTENSION_WAIT_SECS: f64 = 0.3;
 
 pub struct Download {
     pub name: String,
@@ -63,6 +65,9 @@ thread_local! {
 
 struct Shared {
     ucc: Retained<WKUserContentController>,
+    /// The private windows' own content controller: Hush's scripts and the blocker, none of the
+    /// extensions' content scripts (WebKit puts those on the one the tabs of an extension share).
+    private_ucc: Retained<WKUserContentController>,
     store: Retained<WKWebsiteDataStore>,
     scheme: Retained<SchemeHandler>,
     downloads: Retained<DownloadDelegate>,
@@ -120,11 +125,16 @@ define_class!(
             if !store::settings().imported_helium {
                 crate::import::run_first_time(mtm);
             }
-            // Load the first pages only once the blocker is attached (lookup or compile is async).
+            // Load the first pages only once the blocker is attached (lookup or compile is async), and the
+            // extensions are loaded (briefly waited for): a page that starts loading before an extension
+            // is there misses its content scripts at document start.
             crate::privacy::when_ready(move || {
-                restore_session(mtm);
-                let pending: Vec<String> = STATE.with(|s| { let mut s = s.borrow_mut(); s.launched = true; std::mem::take(&mut s.pending_urls) });
-                for u in pending { open_url_anywhere(mtm, &u); }
+                crate::ext::when_loaded(EXTENSION_WAIT_SECS, move || {
+                    restore_session(mtm);
+                    let pending: Vec<String> = STATE.with(|s| { let mut s = s.borrow_mut(); s.launched = true; std::mem::take(&mut s.pending_urls) });
+                    for u in pending { open_url_anywhere(mtm, &u); }
+                    crate::bench::start();
+                });
             });
             start_timers(mtm);
             dev_script();
@@ -471,14 +481,14 @@ fn start_timers(_mtm: MainThreadMarker) {
 
 // ---------------- shared WebKit config ----------------
 
-fn init_shared(mtm: MainThreadMarker) {
+/// A content controller with Hush's own scripts and message handler.
+fn hush_content_controller(mtm: MainThreadMarker, msg: &MessageHandler) -> Retained<WKUserContentController> {
     let ucc = unsafe { WKUserContentController::new(mtm) };
-    let msg = MessageHandler::new(mtm);
     unsafe {
         // The browser<->hush:// bridge lives in a private content world, so web pages never see
         // window.webkit (real Safari doesn't expose it; its presence identifies Hush).
         let hush_world = WKContentWorld::worldWithName(ns_string!("hush"), mtm);
-        ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*msg), &hush_world, ns_string!("hush"));
+        ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(msg), &hush_world, ns_string!("hush"));
         let bridge = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
             WKUserScript::alloc(mtm),
             ns_string!("if(location.protocol==='hush:'){document.addEventListener('hush-msg',e=>{try{window.webkit.messageHandlers.hush.postMessage(JSON.parse(e.detail))}catch(x){}})}"),
@@ -514,6 +524,14 @@ fn init_shared(mtm: MainThreadMarker) {
         );
         ucc.addUserScript(&referrer);
     }
+    ucc
+}
+
+fn init_shared(mtm: MainThreadMarker) {
+    let msg = MessageHandler::new(mtm);
+    let ucc = hush_content_controller(mtm, &msg);
+    let private_ucc = hush_content_controller(mtm, &msg);
+    crate::privacy::follow(&private_ucc);
     let id = store::settings().data_store_id.unwrap_or_else(|| {
         let id = NSUUID::new().UUIDString().to_string();
         store::update_settings(|s| s.data_store_id = Some(id.clone()));
@@ -525,9 +543,39 @@ fn init_shared(mtm: MainThreadMarker) {
     let scheme = SchemeHandler::new(mtm);
     let downloads = DownloadDelegate::new(mtm);
     SHARED.with(|s| {
-        let _ = s.set(Shared { ucc, store, scheme, downloads });
+        let _ = s.set(Shared { ucc, private_ucc, store, scheme, downloads });
     });
     std::mem::forget(msg);
+}
+
+/// The one process pool every tab uses, set to keep a spare web content process running: a new tab then
+/// takes it instead of waiting for one to launch (about 35 ms off the tab's first commit, for about 8 MB
+/// while idle). `_WKProcessPoolConfiguration` is private API, so each selector is checked first. If one
+/// is missing, or HUSH_NO_PREWARM is set, this is None and tabs keep WebKit's default pool, as before.
+fn prewarming_pool() -> Option<Retained<AnyObject>> {
+    thread_local! { static POOL: OnceCell<Option<Retained<AnyObject>>> = const { OnceCell::new() }; }
+    POOL.with(|pool| {
+        pool.get_or_init(|| {
+            if std::env::var_os("HUSH_NO_PREWARM").is_some() {
+                return None;
+            }
+            let config_class = AnyClass::get(c"_WKProcessPoolConfiguration")?;
+            let pool_class = AnyClass::get(c"WKProcessPool")?;
+            if config_class.instance_method(sel!(setPrewarmsProcessesAutomatically:)).is_none()
+                || pool_class.instance_method(sel!(_initWithConfiguration:)).is_none()
+            {
+                return None;
+            }
+            unsafe {
+                let config: Option<Retained<AnyObject>> = msg_send![config_class, new];
+                let config = config?;
+                let _: () = msg_send![&*config, setPrewarmsProcessesAutomatically: true];
+                let pool: Allocated<AnyObject> = msg_send![pool_class, alloc];
+                msg_send![pool, _initWithConfiguration: &*config]
+            }
+        })
+        .clone()
+    })
 }
 
 pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
@@ -536,7 +584,10 @@ pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
         let sh = s.get().expect("shared config");
         unsafe {
             let cfg = WKWebViewConfiguration::new(mtm);
-            cfg.setUserContentController(&sh.ucc);
+            if let Some(pool) = prewarming_pool() {
+                let _: () = msg_send![&*cfg, setProcessPool: &*pool];
+            }
+            cfg.setUserContentController(if private { &sh.private_ucc } else { &sh.ucc });
             if private {
                 let ephemeral = WKWebsiteDataStore::nonPersistentDataStore(mtm);
                 crate::privacy::harden_store(&ephemeral);

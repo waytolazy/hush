@@ -1,7 +1,7 @@
 //! Favicon cache: memory + disk. Fetched with an ephemeral (cookieless) session.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use block2::RcBlock;
@@ -16,6 +16,8 @@ use objc2_foundation::{
 
 thread_local! {
     static MEM: RefCell<HashMap<String, Option<Retained<NSImage>>>> = RefCell::new(HashMap::new());
+    /// Hosts whose icon request got an answer that is not an image: not asked again until the app quits.
+    static FAILED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static SESSION: RefCell<Option<Retained<NSURLSession>>> = const { RefCell::new(None) };
 }
 
@@ -52,6 +54,21 @@ pub fn cached(host: &str) -> Option<Retained<NSImage>> {
         m.insert(host.to_string(), img.clone());
         img
     })
+}
+
+/// Is the icon on disk for `host` less than a week old, so fetching it again is pointless?
+pub fn fresh(host: &str) -> bool {
+    cached(host).is_some()
+        && std::fs::metadata(file_for(host))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < 7 * 24 * 3600)
+}
+
+/// Did an icon request for `host` already come back without a usable image this session?
+pub fn failed(host: &str) -> bool {
+    FAILED.with(|f| f.borrow().contains(host))
 }
 
 define_class!(
@@ -109,16 +126,18 @@ pub fn fetch(host: String, icon_url: &str, done: impl Fn(Retained<NSImage>) + 's
         return;
     }
     let block = RcBlock::new(move |data: *mut NSData, _resp: *mut NSURLResponse, _err: *mut NSError| {
+        // No data at all is a network error that may pass: the next page tries again.
         let Some(data) = (unsafe { data.as_ref() }) else { return };
         let bytes = data.to_vec();
-        if bytes.is_empty() || bytes.len() > 512 * 1024 {
+        let img = if bytes.is_empty() || bytes.len() > 512 * 1024 { None } else { image_from(&bytes) };
+        let Some(img) = img else {
+            // An answer that is not an icon (a 404 page, empty, too big): don't ask this host again.
+            FAILED.with(|f| f.borrow_mut().insert(host.clone()));
             return;
-        }
-        if let Some(img) = image_from(&bytes) {
-            std::fs::write(file_for(&host), &bytes).ok();
-            MEM.with(|m| m.borrow_mut().insert(host.clone(), Some(img.clone())));
-            done(img);
-        }
+        };
+        std::fs::write(file_for(&host), &bytes).ok();
+        MEM.with(|m| m.borrow_mut().insert(host.clone(), Some(img.clone())));
+        done(img);
     });
     let task = unsafe { session().dataTaskWithURL_completionHandler(&url, &block) };
     task.resume();
@@ -126,5 +145,6 @@ pub fn fetch(host: String, icon_url: &str, done: impl Fn(Retained<NSImage>) + 's
 
 pub fn clear() {
     MEM.with(|m| m.borrow_mut().clear());
+    FAILED.with(|f| f.borrow_mut().clear());
     std::fs::remove_dir_all(dir()).ok();
 }

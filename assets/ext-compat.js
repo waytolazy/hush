@@ -1,6 +1,11 @@
 // Hush: fill in Chrome-only extension APIs that WebKit doesn't implement, so Chrome-built
-// extensions don't crash at startup. WebKit's API objects can't be modified, so the
-// chrome/browser namespaces are wrapped in proxies that add the missing pieces.
+// extensions don't crash at startup. WebKit's API objects refuse plain assignment (their properties are
+// read-only), so the missing pieces are added to them in place with defineProperty.
+//
+// The native objects must stay what `chrome` and `browser` are: when a message, port or event is sent to the
+// extension, WebKit reads one of those two globals to find the API object whose listeners to call. With both
+// replaced by a proxy (as this shim once did) it finds none, and every runtime.sendMessage, runtime.connect and
+// event (tabs.*, alarms, storage.onChanged, action.onClicked, ...) sent to a page or worker is dropped, silently.
 (() => {
   const g = globalThis;
   const native = g.browser || g.chrome;
@@ -14,21 +19,43 @@
   const no = (what) => () => Promise.reject(new Error(what + " is not supported in Hush"));
   const ev = () => ({ addListener() {}, removeListener() {}, hasListener() { return false; }, hasListeners() { return false; } });
   const enumProxy = () => new Proxy({}, { get: (_, k) => (typeof k === "string" ? k : undefined) });
-  // Chrome-only events (runtime.onUpdateAvailable, webNavigation.onHistoryStateUpdated, ...) read as
-  // events that never fire: extensions add listeners at startup, and one missing event would throw
-  // there and kill the whole background script.
-  const wrap = (target, extra) => {
-    const missing = {};
-    return new Proxy(target || {}, {
-      get(t, k) {
-        if (k === "__hush") return true;
-        if (extra && Object.prototype.hasOwnProperty.call(extra, k)) return extra[k];
-        const v = Reflect.get(t, k);
-        if (v == null && typeof k === "string" && /^on[A-Z]/.test(k)) return missing[k] || (missing[k] = ev());
-        return typeof v === "function" ? v.bind(t) : v;
-      },
-      has(t, k) { return (extra && k in extra) || k in t; },
-    });
+  const dbg = (m) => { try { if (g.__hushDev) g.__hushDev(m); } catch (e) {} };
+  const define = (o, k, v) => {
+    try { Object.defineProperty(o, k, { value: v, configurable: true, writable: true }); }
+    catch (e) { dbg("cannot define " + String(k) + ": " + e); }
+  };
+  // Fixes up the native namespace `ns` in place, then adds `extra` to it (replacing what it has of the same name).
+  // Its functions work when called loose (`const { query } = chrome.tabs`), as in Chrome, where WebKit's do
+  // nothing. And Chrome-only events (runtime.onUpdateAvailable, webNavigation.onHistoryStateUpdated, ...) read as
+  // events that never fire: extensions add listeners at startup, and one missing event would throw there and
+  // kill the whole background script.
+  // WebKit holds its namespace objects (chrome.runtime, chrome.tabs, storage.local, ...) only weakly: one that
+  // nothing else references is collected, and the next read makes a fresh one without any of these fix-ups.
+  // `adopted` is kept on the API object (as `__hush`, below), so the fixed-up ones stay the ones WebKit returns.
+  const adopted = new Set();
+  const adopt = (ns, extra) => {
+    if (!ns || typeof ns !== "object") return;
+    if (!adopted.has(ns)) {
+      adopted.add(ns);
+      const missing = {};
+      for (const k of Object.getOwnPropertyNames(ns)) {
+        try {
+          const d = Object.getOwnPropertyDescriptor(ns, k);
+          if (d && typeof d.value === "function") define(ns, k, d.value.bind(ns));
+        } catch (e) {}
+      }
+      try {
+        Object.setPrototypeOf(ns, new Proxy(Object.getPrototypeOf(ns), {
+          get(t, k, self) {
+            const v = Reflect.get(t, k, self);
+            if (v == null && typeof k === "string" && /^on[A-Z]/.test(k)) return missing[k] || (missing[k] = ev());
+            return typeof v === "function" ? v.bind(self) : v;
+          },
+          has(t, k) { return (typeof k === "string" && /^on[A-Z]/.test(k)) || Reflect.has(t, k); },
+        }));
+      } catch (e) { dbg("cannot fix up a namespace: " + e); }
+    }
+    for (const k of Object.keys(extra || {})) define(ns, k, extra[k]);
   };
   const has = (o, k) => { try { return o && o[k] != null; } catch (e) { return false; } };
   const stubs = {
@@ -64,67 +91,83 @@
     gcm: () => ({ register: no("gcm"), unregister: ok(), send: no("gcm"), onMessage: ev(), onMessagesDeleted: ev(), onSendError: ev() }),
     instanceID: () => ({ getID: ok(""), getToken: no("instanceID"), deleteToken: ok(), deleteID: ok(), onTokenRefresh: ev() }),
   };
-  const dbg = (m) => { try { if (g.__hushDev) g.__hushDev(m); } catch (e) {} };
   const panel = { path: null, onClick: false };
   try { const m = native.runtime.getManifest(); panel.path = m.side_panel && m.side_panel.default_path; } catch (e) {}
-  const extra = {};
+  // The namespaces WebKit has: fixed up at the end, after the stubs below are added next to them.
+  const natives = Object.getOwnPropertyNames(native);
   for (const [name, make] of Object.entries(stubs)) {
-    if (!has(native, name)) extra[name] = make();
+    if (!has(native, name)) define(native, name, make());
   }
+  // An extension limited to some sites (see `limit_content_scripts` in ext.rs) has its manifest's content
+  // scripts cut down to them before WebKit reads it, and the ones it registers while it runs are cut
+  // down here the same way: a pattern for every site becomes one per allowed host, same scheme and path.
+  // Everything else the extension asked for stays granted. With no site allowed a script keeps an
+  // address that no page has, so that it stays registered and can be updated and removed by its id.
+  const sites = Array.isArray(g.__hushSites) ? g.__hushSites : null;
+  const NO_SITE = "https://hush-no-site.invalid/*";
+  const isBroad = (p) => typeof p === "string" && (p === "<all_urls>" || (p.indexOf("://") > 0 && p.slice(p.indexOf("://") + 3).split("/")[0] === "*"));
+  const narrow = (matches, hosts) => {
+    const out = [];
+    for (const p of matches) {
+      if (!isBroad(p)) { out.push(p); continue; }
+      const rest = p === "<all_urls>" ? "*/*" : p.slice(p.indexOf("://") + 3);
+      const scheme = p === "<all_urls>" ? "*" : p.slice(0, p.indexOf("://"));
+      const path = rest.indexOf("/") >= 0 ? rest.slice(rest.indexOf("/")) : "/*";
+      if (scheme !== "file") for (const h of hosts) out.push(scheme + "://" + h + path);
+    }
+    return out.filter((m, i) => out.indexOf(m) === i);
+  };
+  const limit = (x) => {
+    if (!sites || !Array.isArray(x.matches)) return x;
+    const m = narrow(x.matches, sites);
+    dbg("content script " + x.id + " matches " + JSON.stringify(x.matches) + " -> " + JSON.stringify(m));
+    return Object.assign({}, x, { matches: m.length ? m : [NO_SITE] });
+  };
   // WebKit rejects file:// match patterns; drop them instead of failing the whole call.
   if (has(native, "scripting")) {
     const s = native.scripting;
+    const register = s.registerContentScripts, update = s.updateContentScripts;
     const clean = (scripts) => (Array.isArray(scripts) ? scripts : []).map((x) => {
       const t = Object.assign({}, x);
       for (const k of ["matches", "excludeMatches"]) {
         if (Array.isArray(t[k])) t[k] = t[k].filter((m) => !/^file:/.test(m));
       }
       return t;
-    }).filter((x) => !Array.isArray(x.matches) || x.matches.length);
+    }).filter((x) => !Array.isArray(x.matches) || x.matches.length).map(limit);
     const add = {};
-    if (s.registerContentScripts) add.registerContentScripts = (x, cb) => s.registerContentScripts(clean(x), cb);
-    if (s.updateContentScripts) add.updateContentScripts = (x, cb) => s.updateContentScripts(clean(x), cb);
-    extra.scripting = wrap(s, add);
+    if (register) add.registerContentScripts = (x, cb) => register.call(s, clean(x), cb);
+    if (update) add.updateContentScripts = (x, cb) => update.call(s, clean(x), cb);
+    adopt(s, add);
   }
   if (has(native, "runtime")) {
     const add = {};
     if (!has(native.runtime, "getContexts")) add.getContexts = ok([]);
     if (!has(native.runtime, "ContextType")) add.ContextType = enumProxy();
     if (!has(native.runtime, "OnInstalledReason")) add.OnInstalledReason = { INSTALL: "install", UPDATE: "update", CHROME_UPDATE: "chrome_update", SHARED_MODULE_UPDATE: "shared_module_update" };
-    extra.runtime = wrap(native.runtime, add);
+    adopt(native.runtime, add);
   }
   if (has(native, "action")) {
     const a = native.action;
+    const setPopup = a.setPopup;
     const add = {
       // Keep the panel-as-popup when the extension clears its popup expecting a side panel.
-      setPopup: (d, cb) => (dbg("setPopup " + JSON.stringify(d)), d && !d.popup && panel.path ? a.setPopup(Object.assign({}, d, { popup: panel.path }), cb) : a.setPopup(d, cb)),
+      setPopup: (d, cb) => (dbg("setPopup " + JSON.stringify(d)), d && !d.popup && panel.path ? setPopup.call(a, Object.assign({}, d, { popup: panel.path }), cb) : setPopup.call(a, d, cb)),
     };
     if (!has(a, "openPopup")) add.openPopup = ok();
     if (!has(a, "setBadgeTextColor")) add.setBadgeTextColor = ok();
-    extra.action = wrap(a, add);
+    adopt(a, add);
   }
   if (has(native, "storage")) {
     const st = native.storage;
-    const add = {};
-    if (has(st, "local") && !has(st.local, "setAccessLevel")) add.local = wrap(st.local, { setAccessLevel: ok() });
-    if (has(st, "session") && !has(st.session, "setAccessLevel")) add.session = wrap(st.session, { setAccessLevel: ok() });
-    if (!has(st, "managed")) add.managed = { get: ok({}), onChanged: ev() };
-    extra.storage = wrap(st, add);
+    for (const area of ["local", "session"]) {
+      if (has(st, area) && !has(st[area], "setAccessLevel")) adopt(st[area], { setAccessLevel: ok() });
+    }
+    adopt(st, has(st, "managed") ? {} : { managed: { get: ok({}), onChanged: ev() } });
   }
-  // Every other native namespace (tabs, webNavigation, ...) gets the same wrapper, for its missing events.
-  const spaces = {};
-  const proxied = new Proxy(native, {
-    get(t, k) {
-      if (k === "__hush") return true;
-      if (Object.prototype.hasOwnProperty.call(extra, k)) return extra[k];
-      const v = Reflect.get(t, k);
-      if (v && typeof v === "object" && typeof k === "string") return spaces[k] || (spaces[k] = wrap(v));
-      return typeof v === "function" ? v.bind(t) : v;
-    },
-    has(t, k) { return k in extra || k in t; },
-  });
-  for (const name of ["chrome", "browser"]) {
-    try { Object.defineProperty(g, name, { value: proxied, configurable: true, writable: true }); }
-    catch (e) { try { g[name] = proxied; } catch (e2) {} }
+  // Every other native namespace (tabs, webNavigation, ...) gets the same fix-up, for its missing events.
+  for (const k of natives) {
+    try { adopt(native[k]); } catch (e) {}
   }
+  define(native, "__hush", adopted);
+  dbg("shim fixed up the native API in place; chrome === browser: " + (g.chrome === g.browser));
 })();
