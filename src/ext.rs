@@ -378,6 +378,11 @@ fn load_then(dir: &Path, id: &str, at: Option<usize>, then: Option<Box<dyn FnOnc
             for mp in ext.allRequestedMatchPatterns().iter() {
                 ctx.setPermissionStatus_forMatchPattern(WKWebExtensionContextPermissionStatus::GrantedExplicitly, &mp);
             }
+            // chrome.debugger runs over a native message port ("hush.debugger", see cdp.rs), and WebKit only lets an
+            // extension with the nativeMessaging permission open one. Real hosts stay gated by the manifest check.
+            if declares(&id, "debugger") && !declares(&id, "nativeMessaging") {
+                ctx.setPermissionStatus_forPermission(WKWebExtensionContextPermissionStatus::GrantedExplicitly, &NSString::from_str("nativeMessaging"));
+            }
             if !access.all {
                 eprintln!("hush: extension {id} runs content scripts only on allowed sites ({} allowed)", access.hosts.len());
             }
@@ -1394,6 +1399,17 @@ define_class!(
         /// `runtime.connectNative(host)`: a long-lived connection to a native messaging host.
         #[unsafe(method(webExtensionController:connectUsingMessagePort:forExtensionContext:completionHandler:))]
         fn native_connect(&self, _c: &WKWebExtensionController, port: &objc2_web_kit::WKWebExtensionMessagePort, x: &WKWebExtensionContext, done: &block2::DynBlock<dyn Fn(*mut NSError)>) {
+            // The debugger bridge is answered in-process, before any host lookup, and only for an extension that
+            // declares `debugger`.
+            if unsafe { port.applicationIdentifier() }.is_some_and(|a| a.to_string() == crate::cdp::APP) {
+                let ok = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| l.id.clone())).is_some_and(|id| declares(&id, "debugger"));
+                if ok {
+                    crate::cdp::connect(port, done);
+                } else {
+                    done.call((Retained::as_ptr(&crate::nativemsg::ns_error("This extension does not have the debugger permission.")) as *mut NSError,));
+                }
+                return;
+            }
             let id = chrome_id_of(x).filter(|id| declares(id, "nativeMessaging"));
             crate::nativemsg::connect(port, id.as_deref(), done);
         }

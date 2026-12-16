@@ -1,6 +1,7 @@
 mod app;
 mod bench;
 mod bookmarkbar;
+mod cdp;
 mod ext;
 mod favicon;
 mod import;
