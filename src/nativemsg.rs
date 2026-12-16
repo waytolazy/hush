@@ -105,10 +105,19 @@ pub fn find_host(name: &str, chrome_id: &str, dirs: &[PathBuf]) -> Result<Host, 
     let uid = unsafe { getuid() };
     for d in dirs {
         let file = d.join(format!("{name}.json"));
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        // A manifest anyone else can write could point a host at any program.
-        if !std::fs::metadata(&file).is_ok_and(|m| trusted(&m, uid)) {
+        let Ok(mut f) = std::fs::File::open(&file) else { continue };
+        // A manifest anyone else can write could point a host at any program. Checked on the file that is
+        // read (one open), so it can't be swapped between the check and the read.
+        let Ok(meta) = f.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if !trusted(&meta, uid) {
             return Err(NmError::Forbidden);
+        }
+        let mut text = String::new();
+        if f.read_to_string(&mut text).is_err() {
+            continue;
         }
         let Ok(m) = serde_json::from_str::<serde_json::Value>(&text) else { return Err(NmError::NotFound) };
         let path = m.get("path").and_then(|p| p.as_str()).map(PathBuf::from);
@@ -288,8 +297,9 @@ thread_local! {
     static REPLIES: RefCell<HashMap<u64, Reply>> = RefCell::new(HashMap::new());
 }
 
+/// Hosts running: connections, and one-shot messages waiting for their reply.
 pub fn live_hosts() -> usize {
-    CONNS.with(|c| c.borrow().len())
+    CONNS.with(|c| c.borrow().len()) + REPLIES.with(|r| r.borrow().len())
 }
 
 fn close(id: u64) {

@@ -270,18 +270,14 @@ fn prepare(dir: &Path, access: &SiteAccess) {
     .filter_map(|v| v.as_str())
     .map(|page| dir.join(page.trim_start_matches('/').split(['?', '#']).next().unwrap_or("")))
     .collect();
-    for path in html_files(dir, 3) {
-        let Ok(html) = std::fs::read_to_string(&path) else { continue };
-        if html.contains("hush-compat.js") || !(named.contains(&path) || is_document(&html)) {
+    let found = html_files(dir, 3);
+    let pages = found.iter().filter(|p| !named.contains(p)).map(|p| (p, false)).chain(named.iter().map(|p| (p, true)));
+    for (path, is_named) in pages {
+        let Ok(html) = std::fs::read_to_string(path) else { continue };
+        if html.contains("hush-compat.js") || !(is_named || is_document(&html)) {
             continue;
         }
-        write_atomic(&path, with_shim_tag(&html, "<script src=\"/hush-compat.js\"></script>").as_bytes());
-    }
-    for path in named.iter().filter(|p| !html_files(dir, 3).contains(p)) {
-        let Ok(html) = std::fs::read_to_string(path) else { continue };
-        if !html.contains("hush-compat.js") {
-            write_atomic(path, with_shim_tag(&html, "<script src=\"/hush-compat.js\"></script>").as_bytes());
-        }
+        write_atomic(path, with_shim_tag(&html, "<script src=\"/hush-compat.js\"></script>").as_bytes());
     }
 }
 
@@ -307,7 +303,8 @@ fn html_files(dir: &Path, depth: u32) -> Vec<std::path::PathBuf> {
 /// Whether `html` is a whole page (has a doctype, `<html>` or `<head>`) and not a fragment.
 fn is_document(html: &str) -> bool {
     let l = html.to_ascii_lowercase();
-    l.contains("<!doctype") || l.contains("<html") || l.contains("<head")
+    // `<head` must end there: a fragment with a `<header>` is still a fragment.
+    l.contains("<!doctype") || l.contains("<html") || l.match_indices("<head").any(|(i, _)| matches!(l.as_bytes().get(i + 5), Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
 }
 
 /// Replace `path` with `bytes` all at once: a crash part way leaves the old file, never half a
@@ -482,6 +479,14 @@ fn declares(id: &str, perm: &str) -> bool {
 
 fn manifest_declares(m: &serde_json::Value, perm: &str) -> bool {
     string_list(m, "permissions").iter().any(|p| p == perm)
+}
+
+/// Whether extension `id` may use native messaging: it asks for `nativeMessaging`, outright or as an optional
+/// permission (which `load_then` grants up front, as WebKit only shows the API once it is granted).
+fn may_message_natively(id: &str) -> bool {
+    std::fs::read_to_string(ext_dir().join(id).join("manifest.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|m| manifest_declares(&m, "nativeMessaging") || string_list(&m, "optional_permissions").iter().any(|p| p == "nativeMessaging"))
 }
 
 /// Answers for an extension with no real host behind it (a Safari app extension; Hush loads those without
@@ -828,7 +833,7 @@ fn stable_uuid(id: &str) -> String {
 /// addresses against `runtime.id` works; anything else gets a lowercase stable UUID (hosts are lowercase,
 /// and `runtime.id` has to equal the host).
 fn ext_host(id: &str) -> String {
-    if id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)) { id.to_string() } else { stable_uuid(id).to_lowercase() }
+    if is_chrome_id(id) { id.to_string() } else { stable_uuid(id).to_lowercase() }
 }
 
 /// What to do with the storage folders of one extension context, given the names in WebKit's
@@ -886,10 +891,52 @@ fn perform_command_for_event(event: &NSEvent) -> bool {
     if !mods.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option) {
         return false;
     }
+    // Extensions don't see private windows: a command there would act on a tab of another window.
+    if crate::app::front_window().is_some_and(|w| w.is_private()) {
+        return false;
+    }
+    // Hush's own shortcuts win, as Chrome's do: an extension can't take Cmd+T or Cmd+W.
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let chars = event.charactersIgnoringModifiers().map(|s| s.to_string()).unwrap_or_default();
+    let menu = objc2_app_kit::NSApplication::sharedApplication(mtm).mainMenu();
+    if menu.is_some_and(|m| menu_has_key(&m, &chars, mods)) {
+        return false;
+    }
     LOADED.with(|l| l.borrow().iter().any(|x| unsafe { x.ctx.performCommandForEvent(event) }))
 }
 
-/// Let extension keyboard shortcuts through to the extensions before the menus and pages see them.
+/// Whether a visible item of `menu` (or of its submenus) has the shortcut `chars` + `mods`.
+fn menu_has_key(menu: &NSMenu, chars: &str, mods: NSEventModifierFlags) -> bool {
+    menu.itemArray().iter().any(|i| {
+        !i.isHidden()
+            && (i.submenu().is_some_and(|s| menu_has_key(&s, chars, mods))
+                || key_matches(&i.keyEquivalent().to_string(), i.keyEquivalentModifierMask(), chars, mods))
+    })
+}
+
+/// Whether a menu key equivalent (`key`, `key_mods`) is the key-down `chars` (`charactersIgnoringModifiers`,
+/// which keeps Shift's effect) with `mods`. An upper-case letter in a menu means Shift; for other characters
+/// Shift is part of the character itself (`{` is Shift+[).
+fn key_matches(key: &str, key_mods: NSEventModifierFlags, chars: &str, mods: NSEventModifierFlags) -> bool {
+    let four = NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
+    let (mut key_mods, mut mods) = (key_mods & four, mods & four);
+    if key.is_empty() || chars.is_empty() {
+        return false;
+    }
+    let mut key = key.to_string();
+    if key.chars().count() == 1 && key.chars().all(|c| c.is_alphabetic()) {
+        if key.chars().all(|c| c.is_uppercase()) {
+            key_mods |= NSEventModifierFlags::Shift;
+        }
+        key = key.to_lowercase();
+    } else {
+        key_mods &= !NSEventModifierFlags::Shift;
+        mods &= !NSEventModifierFlags::Shift;
+    }
+    key == chars.to_lowercase() && key_mods == mods
+}
+
+/// Let extension keyboard shortcuts through to the extensions before the pages see them (after Hush's menus).
 fn install_key_monitor() {
     let block = RcBlock::new(|e: NonNull<NSEvent>| -> *mut NSEvent {
         let event = unsafe { e.as_ref() };
@@ -1482,7 +1529,7 @@ define_class!(
                 if ok { r.call((ptr::null_mut(), ptr::null_mut())) } else { r.call((ptr::null_mut(), Retained::as_ptr(&crate::nativemsg::ns_error("Cannot open that side panel.")) as *mut NSError)) }
                 return;
             }
-            if let Some(cid) = chrome_id_of(x).filter(|id| declares(id, "nativeMessaging")) {
+            if let Some(cid) = chrome_id_of(x).filter(|id| may_message_natively(id)) {
                 crate::nativemsg::send_once(msg, app.as_deref(), Some(&cid), reply);
                 return;
             }
@@ -1492,7 +1539,7 @@ define_class!(
         /// `runtime.connectNative(host)`: a long-lived connection to a native messaging host.
         #[unsafe(method(webExtensionController:connectUsingMessagePort:forExtensionContext:completionHandler:))]
         fn native_connect(&self, _c: &WKWebExtensionController, port: &objc2_web_kit::WKWebExtensionMessagePort, x: &WKWebExtensionContext, done: &block2::DynBlock<dyn Fn(*mut NSError)>) {
-            let id = chrome_id_of(x).filter(|id| declares(id, "nativeMessaging"));
+            let id = chrome_id_of(x).filter(|id| may_message_natively(id));
             crate::nativemsg::connect(port, id.as_deref(), done);
         }
 
@@ -1646,6 +1693,7 @@ print([
 const ev = { addListener() {}, removeListener() {} };
 let created = null;
 let disconnect = null;
+let removed = null;
 const ownCommands = { getAll: () => "own" };
 const native = {
   runtime: {
@@ -1653,7 +1701,7 @@ const native = {
     lastError: null,
     connectNative: () => ({
       error: { message: "Specified native messaging host not found." },
-      onDisconnect: { addListener(f) { disconnect = f; }, removeListener() {} },
+      onDisconnect: { addListener(f) { disconnect = f; }, removeListener(f) { removed = f === disconnect; }, hasListener(f) { return f === disconnect; } },
     }),
   },
   alarms: { create(...a) { created = a; return Promise.resolve(); } },
@@ -1697,9 +1745,13 @@ const jobs = [
 Promise.all(jobs).then(() => {
   out.push("alarm args=" + JSON.stringify(created));
   const port = c.runtime.connectNative("host");
-  port.onDisconnect.addListener((p) => out.push("lastError=" + (c.runtime.lastError && c.runtime.lastError.message)));
+  const onGone = (p) => out.push("lastError=" + (c.runtime.lastError && c.runtime.lastError.message));
+  port.onDisconnect.addListener(onGone);
+  out.push("has=" + port.onDisconnect.hasListener(onGone));
   disconnect(port);
   out.push("after=" + c.runtime.lastError);
+  port.onDisconnect.removeListener(onGone);
+  out.push("removed=" + removed);
   print(out.join("\n"));
 });
 "#
@@ -1735,6 +1787,8 @@ Promise.all(jobs).then(() => {
             r#"alarm args=["a",{"delayInMinutes":1}]"#,
             "lastError=Specified native messaging host not found.",
             "after=null",
+            "has=true",
+            "removed=true",
         ] {
             assert!(got.lines().any(|l| l == want), "missing {want:?} in:\n{got}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
         }
@@ -1898,6 +1952,23 @@ setTimeout(tick, 0);
         let out = std::process::Command::new(jsc).arg(&file).output().unwrap();
         std::fs::remove_file(&file).ok();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "function,object", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn menu_shortcuts_match_key_downs() {
+        let (cmd, shift, opt, ctrl) = (NSEventModifierFlags::Command, NSEventModifierFlags::Shift, NSEventModifierFlags::Option, NSEventModifierFlags::Control);
+        assert!(key_matches("t", cmd, "t", cmd));
+        assert!(!key_matches("t", cmd, "t", cmd | shift), "Cmd+Shift+T is another item");
+        assert!(key_matches("t", cmd | shift, "T", cmd | shift));
+        assert!(key_matches("L", cmd, "L", cmd | shift), "upper case means Shift");
+        assert!(!key_matches("l", cmd, "L", cmd | shift));
+        assert!(key_matches("{", cmd, "{", cmd | shift), "Shift is in the character");
+        assert!(key_matches("\t", ctrl, "\t", ctrl | NSEventModifierFlags::CapsLock));
+        assert!(key_matches("\u{f703}", cmd | opt, "\u{f703}", cmd | opt | NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad));
+        assert!(!key_matches("", cmd, "e", cmd));
+        // The installed extensions' shortcuts (Bitwarden's Ctrl+Shift+L is Cmd+Shift+L in WebKit) are not Hush's.
+        assert!(!key_matches("l", cmd, "L", cmd | shift));
+        assert!(!key_matches("p", cmd, "p", opt | shift));
     }
 
     #[test]

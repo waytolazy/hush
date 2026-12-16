@@ -481,8 +481,9 @@ fn start_timers(_mtm: MainThreadMarker) {
 
 // ---------------- shared WebKit config ----------------
 
-/// A content controller with Hush's own scripts and message handler.
-fn hush_content_controller(mtm: MainThreadMarker, msg: &MessageHandler) -> Retained<WKUserContentController> {
+/// A content controller with Hush's own scripts and message handler. `extensions`: for windows that have
+/// extensions (not private ones), with the `chrome` alias their externally connectable pages need.
+fn hush_content_controller(mtm: MainThreadMarker, msg: &MessageHandler, extensions: bool) -> Retained<WKUserContentController> {
     let ucc = unsafe { WKUserContentController::new(mtm) };
     unsafe {
         // The browser<->hush:// bridge lives in a private content world, so web pages never see
@@ -523,7 +524,7 @@ fn hush_content_controller(mtm: MainThreadMarker, msg: &MessageHandler) -> Retai
             &WKContentWorld::defaultClientWorld(mtm),
         );
         ucc.addUserScript(&referrer);
-        if let Some(src) = crate::ext::chrome_alias_script() {
+        if let Some(src) = extensions.then(crate::ext::chrome_alias_script).flatten() {
             let alias = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(&src), WKUserScriptInjectionTime::AtDocumentStart, false);
             ucc.addUserScript(&alias);
         }
@@ -533,8 +534,8 @@ fn hush_content_controller(mtm: MainThreadMarker, msg: &MessageHandler) -> Retai
 
 fn init_shared(mtm: MainThreadMarker) {
     let msg = MessageHandler::new(mtm);
-    let ucc = hush_content_controller(mtm, &msg);
-    let private_ucc = hush_content_controller(mtm, &msg);
+    let ucc = hush_content_controller(mtm, &msg, true);
+    let private_ucc = hush_content_controller(mtm, &msg, false);
     crate::privacy::follow(&private_ucc);
     let id = store::settings().data_store_id.unwrap_or_else(|| {
         let id = NSUUID::new().UUIDString().to_string();

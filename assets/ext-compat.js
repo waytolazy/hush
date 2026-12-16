@@ -187,6 +187,7 @@
     const connectNative = rt.connectNative;
     if (connectNative) {
       let portError = null;
+      const pinned = new WeakMap();
       let desc = null;
       for (let o = rt; o && !desc; o = Object.getPrototypeOf(o)) desc = Object.getOwnPropertyDescriptor(o, "lastError");
       const inner = () => { try { return desc ? (desc.get ? desc.get.call(rt) : desc.value) : null; } catch (e) { return null; } };
@@ -196,7 +197,12 @@
         try {
           const od = port && port.onDisconnect;
           const addListener = od && od.addListener;
-          if (addListener) {
+          const removeListener = od && od.removeListener;
+          const hasListener = od && od.hasListener;
+          if (addListener && removeListener) {
+            // WebKit holds the event object only weakly: pinned to the port, so the wrappers below stay the ones
+            // `port.onDisconnect` returns for as long as the port lives.
+            pinned.set(port, od);
             const wrapped = new Map();
             define(od, "addListener", (fn) => {
               const w = (p) => {
@@ -207,7 +213,8 @@
               wrapped.set(fn, w);
               return addListener.call(od, w);
             });
-            define(od, "removeListener", (fn) => { const w = wrapped.get(fn); wrapped.delete(fn); return od.removeListener.call(od, w || fn); });
+            define(od, "removeListener", (fn) => { const w = wrapped.get(fn); wrapped.delete(fn); return removeListener.call(od, w || fn); });
+            if (hasListener) define(od, "hasListener", (fn) => hasListener.call(od, wrapped.get(fn) || fn));
           }
         } catch (e) { dbg("cannot wrap connectNative port: " + e); }
         return port;
