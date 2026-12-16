@@ -16,6 +16,8 @@
     if (cb) { try { cb(v); } catch (e) {} }
     return Promise.resolve(v);
   };
+  // What runtime.lastError reads while a callback-style call (or a native port's onDisconnect) reports an error.
+  let lastErr = null;
   const no = (what) => () => Promise.reject(new Error(what + " is not supported in Hush"));
   const ev = () => ({ addListener() {}, removeListener() {}, hasListener() { return false; }, hasListeners() { return false; } });
   const enumProxy = () => new Proxy({}, { get: (_, k) => (typeof k === "string" ? k : undefined) });
@@ -80,12 +82,46 @@
         try { return Promise.resolve(native.runtime.sendNativeMessage("hush.sidepanel", { path })).then(() => {}, inTab); } catch (e) { return inTab(); }
       },
     }),
-    identity: () => ({
-      getRedirectURL: (p = "") => `https://${native.runtime && native.runtime.id}.chromiumapp.org/${p}`,
-      launchWebAuthFlow: no("identity.launchWebAuthFlow"), getAuthToken: no("identity.getAuthToken"),
-      removeCachedAuthToken: ok(), clearAllCachedAuthTokens: ok(), getProfileUserInfo: ok({ email: "", id: "" }),
-      getAccounts: ok([]), onSignInChanged: ev(),
-    }),
+    // Sign-in flows. launchWebAuthFlow is answered by Hush itself (src/identity.rs) through the reserved native
+    // application id "hush.identity". The redirect URL is https://<Chrome id>.chromiumapp.org/<path>, the address
+    // OAuth providers have registered for the extension: the folder's Chrome id (told to us in __hushChromeId)
+    // when the runtime id is not one.
+    identity: () => {
+      const isId = (s) => typeof s === "string" && /^[a-p]{32}$/.test(s);
+      const chromeId = () => {
+        const r = native.runtime && native.runtime.id;
+        return isId(r) ? r : isId(g.__hushChromeId) ? g.__hushChromeId : String(r || "").toLowerCase();
+      };
+      const redirect = (p = "") => `https://${chromeId()}.chromiumapp.org/${String(p).replace(/^\//, "")}`;
+      // Promise form, or Chrome's callback form (which reports failure through runtime.lastError).
+      const answer = (args, run) => {
+        const cb = typeof args[args.length - 1] === "function" ? args[args.length - 1] : null;
+        const p = Promise.resolve().then(run);
+        if (!cb) return p;
+        p.then((v) => { try { cb(v); } catch (e) {} }, (e) => {
+          lastErr = { message: (e && e.message) || String(e) };
+          try { cb(undefined); } finally { lastErr = null; }
+        });
+      };
+      const flow = (details) => {
+        if (!details || typeof details !== "object") throw new TypeError("Invalid value for argument 1.");
+        const d = { url: details.url, interactive: !!details.interactive };
+        for (const k of ["abortOnLoadForNonInteractive", "timeoutMsForNonInteractive"]) if (details[k] !== undefined) d[k] = details[k];
+        // WebKit puts "Invalid call to runtime.sendNativeMessage()." in front of the error text.
+        return Promise.resolve(native.runtime.sendNativeMessage("hush.identity", { op: "launchWebAuthFlow", json: JSON.stringify(d), host: chromeId() }))
+          .then((r) => r && r.url, (e) => {
+            throw new Error(String((e && e.message) || e).replace(/^Invalid call to runtime\.sendNativeMessage\(\)\.\s*/, ""));
+          });
+      };
+      return {
+        getRedirectURL: redirect,
+        launchWebAuthFlow: (...a) => answer(a, () => flow(a[0])),
+        // Both need a Chrome account signed in to the browser, which Hush has none of.
+        getAuthToken: (...a) => answer(a, () => { throw new Error("The user is not signed in."); }),
+        removeCachedAuthToken: ok(), clearAllCachedAuthTokens: ok(), getProfileUserInfo: ok({ email: "", id: "" }),
+        getAccounts: ok([]), onSignInChanged: ev(),
+      };
+    },
     idle: () => ({ IdleState: enumProxy(), queryState: ok("active"), setDetectionInterval() {}, getAutoLockDelay: ok(0), onStateChanged: ev() }),
     tabGroups: () => ({ TAB_GROUP_ID_NONE: -1, Color: enumProxy(), query: ok([]), get: ok(null), update: ok(null), move: ok(null), onCreated: ev(), onUpdated: ev(), onRemoved: ev(), onMoved: ev() }),
     debugger: () => ({ attach: no("debugger"), detach: ok(), sendCommand: no("debugger"), getTargets: ok([]), onEvent: ev(), onDetach: ev() }),
@@ -186,12 +222,11 @@
     const rt = native.runtime;
     const connectNative = rt.connectNative;
     if (connectNative) {
-      let portError = null;
       const pinned = new WeakMap();
       let desc = null;
       for (let o = rt; o && !desc; o = Object.getPrototypeOf(o)) desc = Object.getOwnPropertyDescriptor(o, "lastError");
       const inner = () => { try { return desc ? (desc.get ? desc.get.call(rt) : desc.value) : null; } catch (e) { return null; } };
-      try { Object.defineProperty(rt, "lastError", { get: () => portError || inner(), configurable: true }); } catch (e) { dbg("cannot define lastError: " + e); }
+      try { Object.defineProperty(rt, "lastError", { get: () => lastErr || inner(), configurable: true }); } catch (e) { dbg("cannot define lastError: " + e); }
       add.connectNative = (...a) => {
         const port = connectNative.apply(rt, a);
         try {
@@ -207,8 +242,8 @@
             define(od, "addListener", (fn) => {
               const w = (p) => {
                 const e = (p && p.error) || (port && port.error);
-                portError = e ? { message: typeof e === "string" ? e : (e.message || String(e)) } : null;
-                try { return fn(p); } finally { portError = null; }
+                lastErr = e ? { message: typeof e === "string" ? e : (e.message || String(e)) } : null;
+                try { return fn(p); } finally { lastErr = null; }
               };
               wrapped.set(fn, w);
               return addListener.call(od, w);

@@ -220,7 +220,8 @@ fn prepare(dir: &Path, access: &SiteAccess) {
     let Ok(mut m) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
     let dev = std::env::var("HUSH_DEV_SCRIPT").is_ok();
     let mut changed = limit_content_scripts(&mut m, access);
-    let compat = format!("{}{}{COMPAT_JS}", sites_config(access), if dev { format!("{DEV_LOG_JS}\n") } else { String::new() });
+    let chrome_id = dir.file_name().and_then(|n| n.to_str()).filter(|n| is_chrome_id(n)).map(|n| format!("globalThis.__hushChromeId = \"{n}\";\n")).unwrap_or_default();
+    let compat = format!("{}{}{}{COMPAT_JS}", sites_config(access), chrome_id, if dev { format!("{DEV_LOG_JS}\n") } else { String::new() });
     write_atomic(&dir.join("hush-compat.js"), compat.as_bytes());
     if let Some(bg) = m.get_mut("background").and_then(|b| b.as_object_mut()) {
         if let Some(sw) = bg.get("service_worker").and_then(|v| v.as_str()).map(String::from) {
@@ -249,6 +250,7 @@ fn prepare(dir: &Path, access: &SiteAccess) {
             }
         }
     }
+    changed |= add_bridge_permission(&mut m);
     if changed {
         if let Ok(out) = serde_json::to_vec_pretty(&m) { write_atomic(&mpath, &out); }
     }
@@ -463,6 +465,18 @@ fn side_panel_request(msg: &AnyObject, x: &WKWebExtensionContext) -> bool {
     true
 }
 
+/// `{op: "launchWebAuthFlow", json, host}` from the shim's `identity` stub: see `identity.rs`.
+fn identity_request(msg: &AnyObject, x: &WKWebExtensionContext, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+    let who = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| (l.id.clone(), l.name.clone())));
+    let (Some((id, name)), Some("launchWebAuthFlow"), Some(json)) = (who, ns_dict_string(msg, "op").as_deref(), ns_dict_string(msg, "json")) else {
+        let r = reply_copy(reply);
+        r.call((ptr::null_mut(), Retained::as_ptr(&crate::nativemsg::ns_error("Unsupported identity request.")) as *mut NSError));
+        return;
+    };
+    let cid = chrome_id_of(x);
+    crate::identity::launch(&id, &name, cid.as_deref(), &json, &ns_dict_string(msg, "host").unwrap_or_default(), reply);
+}
+
 fn ns_dict_string(msg: &AnyObject, key: &str) -> Option<String> {
     let d = msg.downcast_ref::<objc2_foundation::NSDictionary>()?;
     let d: &objc2_foundation::NSDictionary<NSString, AnyObject> = unsafe { &*(d as *const objc2_foundation::NSDictionary as *const _) };
@@ -478,7 +492,26 @@ fn declares(id: &str, perm: &str) -> bool {
 }
 
 fn manifest_declares(m: &serde_json::Value, perm: &str) -> bool {
-    string_list(m, "permissions").iter().any(|p| p == perm)
+    // What `add_bridge_permission` put there is Hush's, not something the extension asked for.
+    !string_list(m, "_hush_added_permissions").iter().any(|p| p == perm) && string_list(m, "permissions").iter().any(|p| p == perm)
+}
+
+/// WebKit gives an extension `runtime.sendNativeMessage` only with the `nativeMessaging` permission, and Hush
+/// answers its own calls (`hush.identity`) over it. An extension that asks for `identity` gets the permission
+/// added, noted in `_hush_added_permissions` so that `declares` still says what it really asked for, and
+/// real native messaging hosts stay out of its reach. True when the manifest changed.
+fn add_bridge_permission(m: &mut serde_json::Value) -> bool {
+    let asked = |m: &serde_json::Value| string_list(m, "permissions");
+    if !asked(m).iter().any(|p| p == "identity") || asked(m).iter().any(|p| p == "nativeMessaging") {
+        return false;
+    }
+    let Some(o) = m.as_object_mut() else { return false };
+    if let Some(serde_json::Value::Array(perms)) = o.get_mut("permissions") {
+        perms.push(serde_json::json!("nativeMessaging"));
+        o.insert("_hush_added_permissions".into(), serde_json::json!(["nativeMessaging"]));
+        return true;
+    }
+    false
 }
 
 /// Whether extension `id` may use native messaging: it asks for `nativeMessaging`, outright or as an optional
@@ -1394,6 +1427,7 @@ pub fn toggle_enabled(id: &str) {
 /// Unload extension `id`. Returns its place in the list of loaded ones.
 fn unload(id: &str) -> Option<usize> {
     let ctx = find(id)?;
+    crate::identity::cancel_for(id);
     // Close its side-panel popover first, without telling WebKit to close the popup: once the context is
     // unloaded its action is gone, and `closePopup` on it from the popover's close callback crashed.
     let panel = PANEL.with(|p| {
@@ -1527,6 +1561,10 @@ define_class!(
                 let ok = side_panel_request(msg, x);
                 let r = reply_copy(reply);
                 if ok { r.call((ptr::null_mut(), ptr::null_mut())) } else { r.call((ptr::null_mut(), Retained::as_ptr(&crate::nativemsg::ns_error("Cannot open that side panel.")) as *mut NSError)) }
+                return;
+            }
+            if app.as_deref() == Some(crate::identity::APP) {
+                identity_request(msg, x, reply);
                 return;
             }
             if let Some(cid) = chrome_id_of(x).filter(|id| may_message_natively(id)) {
@@ -1789,6 +1827,69 @@ Promise.all(jobs).then(() => {
             "after=null",
             "has=true",
             "removed=true",
+        ] {
+            assert!(got.lines().any(|l| l == want), "missing {want:?} in:\n{got}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// The shim's identity stub: redirect URL, both call forms, Chrome's errors, and what goes to Hush.
+    #[test]
+    fn compat_shim_identity_flows() {
+        let jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc";
+        if !Path::new(jsc).exists() {
+            eprintln!("skipped: no jsc");
+            return;
+        }
+        let harness = r#"
+const sent = [];
+globalThis.__hushChromeId = "abcdefghijklmnopabcdefghijklmnop";
+const native = {
+  runtime: {
+    id: "A8456F4D-D9D0-4351-8E53-F474A8681BC5", getManifest: () => ({}), lastError: null,
+    connectNative() {},
+    sendNativeMessage(app, msg) {
+      sent.push(app + " " + JSON.stringify(msg));
+      const d = JSON.parse(msg.json);
+      return d.url.includes("deny") ? Promise.reject(new Error("Invalid call to runtime.sendNativeMessage(). The user did not approve access.")) : Promise.resolve({ url: "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/cb?code=xyz" });
+    },
+  },
+};
+globalThis.chrome = native;
+__COMPAT__
+const c = globalThis.chrome, out = [];
+out.push("redirect=" + c.identity.getRedirectURL("cb") + " " + c.identity.getRedirectURL("/cb/x") + " " + c.identity.getRedirectURL());
+(async () => {
+  out.push("promise=" + await c.identity.launchWebAuthFlow({ url: "https://idp.example/auth", interactive: true, timeoutMsForNonInteractive: 500 }));
+  try { await c.identity.launchWebAuthFlow({ url: "https://idp.example/deny" }); } catch (e) { out.push("rejected=" + e.message); }
+  await new Promise((done) => { const r = c.identity.launchWebAuthFlow({ url: "https://idp.example/auth" }, (u) => { out.push("cb=" + u + " lastError=" + c.runtime.lastError); done(); }); out.push("cbReturn=" + r); });
+  await new Promise((done) => c.identity.launchWebAuthFlow({ url: "https://idp.example/deny" }, (u) => { out.push("cbErr=" + u + " " + (c.runtime.lastError && c.runtime.lastError.message)); done(); }));
+  out.push("after=" + c.runtime.lastError);
+  try { await c.identity.getAuthToken({ interactive: true }); } catch (e) { out.push("token=" + e.message); }
+  out.push("profile=" + JSON.stringify(await c.identity.getProfileUserInfo()));
+  try { await c.identity.launchWebAuthFlow(); } catch (e) { out.push("noargs=" + e.name); }
+  out.push(...sent);
+  print(out.join("\n"));
+})();
+"#
+        .replace("__COMPAT__", COMPAT_JS);
+        let file = std::env::temp_dir().join(format!("hush-compat-test3-{}.js", std::process::id()));
+        std::fs::write(&file, harness).unwrap();
+        let out = std::process::Command::new(jsc).arg(&file).output().unwrap();
+        std::fs::remove_file(&file).ok();
+        let got = String::from_utf8_lossy(&out.stdout).to_string();
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        for want in [
+            format!("redirect=https://{id}.chromiumapp.org/cb https://{id}.chromiumapp.org/cb/x https://{id}.chromiumapp.org/"),
+            format!("promise=https://{id}.chromiumapp.org/cb?code=xyz"),
+            "rejected=The user did not approve access.".to_string(),
+            format!("cb=https://{id}.chromiumapp.org/cb?code=xyz lastError=null"),
+            "cbReturn=undefined".to_string(),
+            "cbErr=undefined The user did not approve access.".to_string(),
+            "after=null".to_string(),
+            "token=The user is not signed in.".to_string(),
+            r#"profile={"email":"","id":""}"#.to_string(),
+            "noargs=TypeError".to_string(),
+            r#"hush.identity {"op":"launchWebAuthFlow","json":"{\"url\":\"https://idp.example/auth\",\"interactive\":true,\"timeoutMsForNonInteractive\":500}","host":"abcdefghijklmnopabcdefghijklmnop"}"#.to_string(),
         ] {
             assert!(got.lines().any(|l| l == want), "missing {want:?} in:\n{got}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
         }
@@ -2290,6 +2391,22 @@ setTimeout(tick, 0);
         assert_eq!(storage_rename(&names(&["A", "b"]), "A", "b"), None);
         assert_eq!(storage_rename(&names(&["x"]), "A", "b"), None);
         assert_eq!(storage_rename(&names(&["A"]), "A", "A"), None);
+    }
+
+    #[test]
+    fn identity_extensions_get_the_bridge_permission_but_not_real_native_hosts() {
+        let mut m: serde_json::Value = serde_json::from_str(r#"{"permissions": ["storage", "identity"]}"#).unwrap();
+        assert!(add_bridge_permission(&mut m));
+        assert!(string_list(&m, "permissions").contains(&"nativeMessaging".to_string()));
+        assert!(!manifest_declares(&m, "nativeMessaging"), "Hush's own permission must not unlock native hosts");
+        assert!(manifest_declares(&m, "identity"));
+        // Idempotent, and an extension that really asks for it, or doesn't use identity, is left alone.
+        assert!(!add_bridge_permission(&mut m));
+        let mut real: serde_json::Value = serde_json::from_str(r#"{"permissions": ["identity", "nativeMessaging"]}"#).unwrap();
+        assert!(!add_bridge_permission(&mut real) && manifest_declares(&real, "nativeMessaging"));
+        let mut none: serde_json::Value = serde_json::from_str(r#"{"permissions": ["storage"]}"#).unwrap();
+        assert!(!add_bridge_permission(&mut none));
+        assert!(string_list(&none, "_hush_added_permissions").is_empty());
     }
 
     #[test]

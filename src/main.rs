@@ -3,6 +3,7 @@ mod bench;
 mod bookmarkbar;
 mod ext;
 mod favicon;
+mod identity;
 mod import;
 mod nativemsg;
 mod privacy;
