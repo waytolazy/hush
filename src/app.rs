@@ -577,24 +577,37 @@ define_class!(
             unsafe {
                 let req = task.request();
                 let Some(url) = req.URL() else { return };
-                let html = newtab_html();
-                let data = NSData::with_bytes(html.as_bytes());
-                let resp = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
-                    NSURLResponse::alloc(), &url, Some(ns_string!("text/html")), data.length() as isize, Some(ns_string!("utf-8")));
-                task.didReceiveResponse(&resp);
-                task.didReceiveData(&data);
-                task.didFinish();
+                let s = url.absoluteString().map(|s| s.to_string()).unwrap_or_default();
+                if let Some(q) = crate::search::query_of(&s) {
+                    crate::search::start(task, &url, q);
+                    return;
+                }
+                respond(task, &url, &newtab_html());
             }
         }
 
         #[unsafe(method(webView:stopURLSchemeTask:))]
-        fn stop(&self, _wv: &WKWebView, _task: &ProtocolObject<dyn WKURLSchemeTask>) {}
+        fn stop(&self, _wv: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            crate::search::stopped(task);
+        }
     }
 );
 
 impl SchemeHandler {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+/// Answer a hush:// scheme task with an HTML page.
+pub fn respond(task: &ProtocolObject<dyn WKURLSchemeTask>, url: &NSURL, html: &str) {
+    let data = NSData::with_bytes(html.as_bytes());
+    unsafe {
+        let resp = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
+            NSURLResponse::alloc(), url, Some(ns_string!("text/html")), data.length() as isize, Some(ns_string!("utf-8")));
+        task.didReceiveResponse(&resp);
+        task.didReceiveData(&data);
+        task.didFinish();
     }
 }
 

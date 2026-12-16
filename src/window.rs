@@ -20,7 +20,7 @@ use objc2_foundation::{
     NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
 };
 use objc2_web_kit::{
-    WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKMediaCaptureType, WKNavigation,
+    WKContentWorld, WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKMediaCaptureType, WKNavigation,
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
     WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKPermissionDecision,
     WKSecurityOrigin, WKUIDelegate, WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow,
@@ -130,7 +130,8 @@ define_class!(
         }
 
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
-        fn decide_response(&self, _wv: &WKWebView, resp: &WKNavigationResponse, decide: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>) {
+        fn decide_response(&self, wv: &WKWebView, resp: &WKNavigationResponse, decide: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>) {
+            self.note_referrer_header(wv, resp);
             decide.call((policy_for_response(resp),));
         }
 
@@ -144,6 +145,12 @@ define_class!(
         fn did_commit(&self, wv: &WKWebView, _n: Option<&WKNavigation>) {
             if let Some((_, tab)) = self.tab_for(wv) {
                 let url = webview_url(wv);
+                // The header can't be changed, but a <meta name="referrer"> overrides it (isolated world).
+                let weak = tab.ivars().weak_referrer.borrow_mut().take();
+                if weak.as_deref().map(urlutil::without_fragment) == Some(urlutil::without_fragment(&url)) {
+                    let js = NSString::from_str(include_str!("../assets/referrer-header-floor.js"));
+                    unsafe { wv.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&js, None, &WKContentWorld::defaultClientWorld(self.mtm()), None) };
+                }
                 let host = urlutil::host_of(&url);
                 *tab.ivars().favicon.borrow_mut() = crate::favicon::cached(&host);
                 *tab.ivars().url.borrow_mut() = url.clone();
@@ -730,6 +737,19 @@ impl HushWindow {
         self.ivars().tabs.borrow().iter().position(|t| ptr::eq(&**t, tab))
     }
 
+    /// Remember a main-frame response whose `Referrer-Policy` header would leak the full URL
+    /// cross-site (`did_commit` then adds the floor); any other main-frame response clears it.
+    fn note_referrer_header(&self, wv: &WKWebView, resp: &WKNavigationResponse) {
+        if !unsafe { resp.isForMainFrame() } { return; }
+        let Some((_, tab)) = self.tab_for(wv) else { return };
+        let r = unsafe { resp.response() };
+        let weak = r.downcast_ref::<objc2_foundation::NSHTTPURLResponse>()
+            .and_then(|h| h.valueForHTTPHeaderField(ns_string!("Referrer-Policy")))
+            .is_some_and(|v| urlutil::weak_referrer_header(&v.to_string()));
+        let url = r.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string());
+        *tab.ivars().weak_referrer.borrow_mut() = if weak { url } else { None };
+    }
+
     fn tab_for(&self, wv: &WKWebView) -> Option<(usize, Retained<HushTab>)> {
         let tabs = self.ivars().tabs.borrow();
         tabs.iter().enumerate().find_map(|(i, t)| {
@@ -1292,6 +1312,8 @@ impl HushWindow {
         let first = urlutil::input_to_url(q);
         if first.starts_with(urlutil::SEARCH) {
             rows.push(Row { icon: "magnifyingglass", title: q.to_string(), detail: "DuckDuckGo".into(), url: first });
+        } else if first.starts_with(urlutil::PRIVATE_SEARCH) {
+            rows.push(Row { icon: "magnifyingglass", title: q.to_string(), detail: "Private search".into(), url: first });
         } else {
             rows.push(Row { icon: "globe", title: q.to_string(), detail: String::new(), url: first });
         }

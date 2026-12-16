@@ -29,6 +29,8 @@ pub struct TabIvars {
     pub http_warning: RefCell<Option<String>>,
     /// The next navigation is our own simulated warning page: let it through.
     pub showing_warning: Cell<bool>,
+    /// Main-frame response URL whose `Referrer-Policy` header is weak; the floor is added when it commits.
+    pub weak_referrer: RefCell<Option<String>>,
 }
 
 define_class!(
@@ -152,6 +154,7 @@ impl HushTab {
             upgraded: RefCell::new(None),
             http_warning: RefCell::new(None),
             showing_warning: Cell::new(false),
+            weak_referrer: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }

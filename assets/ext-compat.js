@@ -14,15 +14,22 @@
   const no = (what) => () => Promise.reject(new Error(what + " is not supported in Hush"));
   const ev = () => ({ addListener() {}, removeListener() {}, hasListener() { return false; }, hasListeners() { return false; } });
   const enumProxy = () => new Proxy({}, { get: (_, k) => (typeof k === "string" ? k : undefined) });
-  const wrap = (target, extra) => new Proxy(target || {}, {
-    get(t, k) {
-      if (k === "__hush") return true;
-      if (extra && Object.prototype.hasOwnProperty.call(extra, k)) return extra[k];
-      const v = Reflect.get(t, k);
-      return typeof v === "function" ? v.bind(t) : v;
-    },
-    has(t, k) { return (extra && k in extra) || k in t; },
-  });
+  // Chrome-only events (runtime.onUpdateAvailable, webNavigation.onHistoryStateUpdated, ...) read as
+  // events that never fire: extensions add listeners at startup, and one missing event would throw
+  // there and kill the whole background script.
+  const wrap = (target, extra) => {
+    const missing = {};
+    return new Proxy(target || {}, {
+      get(t, k) {
+        if (k === "__hush") return true;
+        if (extra && Object.prototype.hasOwnProperty.call(extra, k)) return extra[k];
+        const v = Reflect.get(t, k);
+        if (v == null && typeof k === "string" && /^on[A-Z]/.test(k)) return missing[k] || (missing[k] = ev());
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+      has(t, k) { return (extra && k in extra) || k in t; },
+    });
+  };
   const has = (o, k) => { try { return o && o[k] != null; } catch (e) { return false; } };
   const stubs = {
     offscreen: () => ({ Reason: enumProxy(), createDocument: ok(), closeDocument: ok(), hasDocument: ok(false) }),
@@ -83,6 +90,7 @@
     const add = {};
     if (!has(native.runtime, "getContexts")) add.getContexts = ok([]);
     if (!has(native.runtime, "ContextType")) add.ContextType = enumProxy();
+    if (!has(native.runtime, "OnInstalledReason")) add.OnInstalledReason = { INSTALL: "install", UPDATE: "update", CHROME_UPDATE: "chrome_update", SHARED_MODULE_UPDATE: "shared_module_update" };
     extra.runtime = wrap(native.runtime, add);
   }
   if (has(native, "action")) {
@@ -92,6 +100,7 @@
       setPopup: (d, cb) => (dbg("setPopup " + JSON.stringify(d)), d && !d.popup && panel.path ? a.setPopup(Object.assign({}, d, { popup: panel.path }), cb) : a.setPopup(d, cb)),
     };
     if (!has(a, "openPopup")) add.openPopup = ok();
+    if (!has(a, "setBadgeTextColor")) add.setBadgeTextColor = ok();
     extra.action = wrap(a, add);
   }
   if (has(native, "storage")) {
@@ -102,7 +111,18 @@
     if (!has(st, "managed")) add.managed = { get: ok({}), onChanged: ev() };
     extra.storage = wrap(st, add);
   }
-  const proxied = wrap(native, extra);
+  // Every other native namespace (tabs, webNavigation, ...) gets the same wrapper, for its missing events.
+  const spaces = {};
+  const proxied = new Proxy(native, {
+    get(t, k) {
+      if (k === "__hush") return true;
+      if (Object.prototype.hasOwnProperty.call(extra, k)) return extra[k];
+      const v = Reflect.get(t, k);
+      if (v && typeof v === "object" && typeof k === "string") return spaces[k] || (spaces[k] = wrap(v));
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+    has(t, k) { return k in extra || k in t; },
+  });
   for (const name of ["chrome", "browser"]) {
     try { Object.defineProperty(g, name, { value: proxied, configurable: true, writable: true }); }
     catch (e) { try { g[name] = proxied; } catch (e2) {} }

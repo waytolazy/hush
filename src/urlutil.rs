@@ -3,6 +3,14 @@
 use url::Url;
 
 pub const SEARCH: &str = "https://duckduckgo.com/?q=";
+/// Hush's own private search page (see `search.rs`). Opt-in: type `!p <words>` in the bar.
+pub const PRIVATE_SEARCH: &str = "hush://search?q=";
+const PRIVATE_PREFIX: &str = "!p ";
+
+pub fn private_search_url(q: &str) -> String {
+    let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+    format!("{PRIVATE_SEARCH}{enc}")
+}
 pub const NEWTAB: &str = "hush://newtab";
 
 pub fn search_url(q: &str) -> String {
@@ -15,6 +23,9 @@ pub fn input_to_url(input: &str) -> String {
     let s = input.trim();
     if s.is_empty() {
         return NEWTAB.into();
+    }
+    if let Some(q) = s.strip_prefix(PRIVATE_PREFIX) {
+        return private_search_url(q.trim());
     }
     if s.contains(char::is_whitespace) {
         return search_url(s);
@@ -54,6 +65,10 @@ fn looks_like_host(s: &str) -> bool {
 pub fn display_url(u: &str) -> String {
     if u.starts_with("hush://newtab") || u == "about:blank" {
         return String::new();
+    }
+    // A search shows its words, not the internal hush:// address.
+    if let Some(q) = u.strip_prefix(PRIVATE_SEARCH) {
+        return url::form_urlencoded::parse(format!("q={q}").as_bytes()).map(|(_, v)| v.into_owned()).next().unwrap_or_default();
     }
     u.into()
 }
@@ -233,9 +248,37 @@ pub fn host_of(u: &str) -> String {
     Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
 }
 
+/// True when a `Referrer-Policy` header lets the full URL go to other sites.
+/// Comma-separated; the last recognized token wins, unknown ones are ignored.
+pub fn weak_referrer_header(v: &str) -> bool {
+    const KNOWN: [&str; 8] = [
+        "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+        "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url",
+    ];
+    let last = v.split(',').map(|t| t.trim().to_ascii_lowercase()).rfind(|t| KNOWN.contains(&t.as_str()));
+    matches!(last.as_deref(), Some("unsafe-url" | "no-referrer-when-downgrade"))
+}
+
+/// URL without its `#fragment`.
+pub fn without_fragment(u: &str) -> &str {
+    u.split('#').next().unwrap_or(u)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn referrer_policy_header() {
+        for weak in ["unsafe-url", "no-referrer-when-downgrade", " Unsafe-URL ", "no-referrer, unsafe-url", "unsafe-url, bogus", "unsafe-url,"] {
+            assert!(weak_referrer_header(weak), "{weak}");
+        }
+        for ok in ["", "bogus", "unsafe-url, no-referrer", "strict-origin-when-cross-origin", "origin-when-cross-origin", "same-origin", "no-referrer"] {
+            assert!(!weak_referrer_header(ok), "{ok}");
+        }
+        assert_eq!(without_fragment("https://a.b/c?d#e"), "https://a.b/c?d");
+        assert_eq!(without_fragment("https://a.b/"), "https://a.b/");
+    }
 
     #[test]
     fn favicon_fetch_restrictions() {
@@ -339,6 +382,10 @@ mod tests {
     #[test]
     fn display() {
         assert_eq!(display_url("hush://newtab"), "");
+        assert_eq!(display_url("hush://search?q=c%2B%2B+rust"), "c++ rust");
+        assert_eq!(display_url("https://duckduckgo.com/?q=a"), "https://duckduckgo.com/?q=a");
+        assert_eq!(input_to_url("!p oled monitors "), "hush://search?q=oled+monitors");
+        assert_eq!(input_to_url("oled monitors"), "https://duckduckgo.com/?q=oled+monitors");
         assert_eq!(display_url("about:blank"), "");
         assert_eq!(display_url("https://a.com/"), "https://a.com/");
     }

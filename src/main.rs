@@ -4,6 +4,7 @@ mod ext;
 mod favicon;
 mod import;
 mod privacy;
+mod search;
 mod store;
 mod tab;
 mod tabstrip;

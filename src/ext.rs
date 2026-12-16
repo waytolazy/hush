@@ -128,7 +128,11 @@ fn manifest_version(dir: &Path) -> Option<String> {
 }
 
 const COMPAT_JS: &str = include_str!("../assets/ext-compat.js");
-const DEV_LOG_JS: &str = r#"(() => { const send = (k, m) => { try { fetch('http://127.0.0.1:8765/' + k + '?' + encodeURIComponent(String(m).slice(0, 1500))); } catch (e) {} };
+// The `.catch` matters: a blocked log request (extension CSP `connect-src`, or no log server) rejects,
+// and without it that rejection fired `unhandledrejection` below, which logged again: an endless loop
+// at 100% CPU that looked like the extension itself spinning. `keepalive` lets the last message out
+// when a background script throws at startup and its worker is torn down at once.
+const DEV_LOG_JS: &str = r#"(() => { const send = (k, m) => { try { fetch('http://127.0.0.1:8765/' + k + '?' + encodeURIComponent(String(m).slice(0, 1500)), { keepalive: true }).catch(() => {}); } catch (e) {} };
 globalThis.addEventListener('error', (e) => send('error', (e.message || e) + ' @ ' + e.filename + ':' + e.lineno));
 globalThis.addEventListener('unhandledrejection', (e) => send('rejection', (e.reason && (e.reason.stack || e.reason.message)) || e.reason));
 globalThis.__hushDev = (m) => send('dbg', m);
@@ -208,6 +212,7 @@ pub fn load(dir: &Path, id: &str) {
             return;
         };
         let Some(ctrl) = controller() else { return };
+        let dev = std::env::var("HUSH_DEV_SCRIPT").is_ok();
         unsafe {
             let ctx = WKWebExtensionContext::contextForExtension(ext);
             ctx.setUniqueIdentifier(&NSString::from_str(&stable_uuid(&id)));
@@ -226,7 +231,8 @@ pub fn load(dir: &Path, id: &str) {
             for e in ext.errors().iter() {
                 eprintln!("hush: extension {id} warning: {}", e.localizedDescription());
             }
-            if std::env::var("HUSH_DEV_SCRIPT").is_ok() {
+            if dev {
+                eprintln!("hush: extension {id} context loaded, loading background");
                 ctx.setInspectable(true);
                 let id3 = id.clone();
                 let bg = RcBlock::new(move |e: *mut NSError| {
@@ -252,6 +258,11 @@ pub fn load(dir: &Path, id: &str) {
         for w in crate::app::windows() { refresh_buttons(&w); }
     });
     unsafe { WKWebExtension::extensionWithResourceBaseURL_completionHandler(&url, &block, MainThreadMarker::new().unwrap()) };
+}
+
+/// Seconds to wait before answering a native message whose `command` only asks the app to wait.
+fn native_sleep_secs(command: Option<&str>) -> Option<f64> {
+    (command == Some("sleep")).then_some(10.0)
 }
 
 /// Deterministic UUID-shaped id per extension so its storage survives restarts.
@@ -745,6 +756,29 @@ define_class!(
             done.call((ptr::null_mut(),));
         }
 
+        /// Native messaging (`runtime.sendNativeMessage`). Hush loads Safari web extensions without
+        /// their container app, so nothing answers. Bitwarden's Safari build paces its vault-timeout
+        /// loop with a "sleep" message the app answers after 10 s; an instant error made that loop
+        /// burn a full CPU core. Answer "sleep" the way the app does; everything else is unsupported.
+        #[unsafe(method(webExtensionController:sendMessage:toApplicationWithIdentifier:forExtensionContext:replyHandler:))]
+        fn native_message(&self, _c: &WKWebExtensionController, msg: &AnyObject, _app: Option<&NSString>, _x: &WKWebExtensionContext, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+            let cmd = msg.downcast_ref::<objc2_foundation::NSDictionary>().and_then(|d| {
+                let d: &objc2_foundation::NSDictionary<NSString, AnyObject> = unsafe { &*(d as *const objc2_foundation::NSDictionary as *const _) };
+                d.objectForKey(ns_string!("command")).and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string())
+            });
+            match native_sleep_secs(cmd.as_deref()) {
+                Some(secs) => {
+                    let reply = reply.copy();
+                    let later = RcBlock::new(move |_t: NonNull<objc2_foundation::NSTimer>| reply.call((ptr::null_mut(), ptr::null_mut())));
+                    unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &later) };
+                }
+                None => {
+                    let err = NSError::new(1, ns_string!("HushNativeMessaging"));
+                    reply.call((ptr::null_mut(), Retained::as_ptr(&err) as *mut NSError));
+                }
+            }
+        }
+
         #[unsafe(method(webExtensionController:promptForPermissions:inTab:forExtensionContext:completionHandler:))]
         fn prompt_perms(&self, _c: &WKWebExtensionController, perms: &NSSet<WKWebExtensionPermission>, _t: Option<&ProtocolObject<dyn WKWebExtensionTab>>, _x: &WKWebExtensionContext, done: &block2::DynBlock<dyn Fn(NonNull<NSSet<WKWebExtensionPermission>>, *mut NSDate)>) {
             done.call((NonNull::from(perms), ptr::null_mut()));
@@ -815,6 +849,58 @@ define_class!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the compat shim in the system JavaScript engine against a fake WebKit `chrome` object.
+    #[test]
+    fn compat_shim_fills_chrome_only_apis() {
+        let jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc";
+        if !Path::new(jsc).exists() {
+            eprintln!("skipped: no jsc");
+            return;
+        }
+        let harness = r#"
+const ev = { addListener() {} };
+const native = {
+  runtime: { id: "x", getManifest: () => ({}), onInstalled: ev },
+  webNavigation: { onCommitted: ev, getFrame() { return this === native.webNavigation ? "bound" : "unbound"; } },
+  action: { setPopup() {} },
+};
+globalThis.chrome = native;
+__COMPAT__
+const c = globalThis.chrome;
+print([
+  typeof c.runtime.onUpdateAvailable.addListener,
+  typeof c.webNavigation.onHistoryStateUpdated.addListener,
+  c.webNavigation.onHistoryStateUpdated === c.webNavigation.onHistoryStateUpdated,
+  c.webNavigation.onCommitted === ev,
+  c.runtime.onInstalled === ev,
+  c.webNavigation.getFrame(),
+  typeof c.webNavigation.notAnEvent,
+  c.webNavigation === c.webNavigation,
+  c.runtime.OnInstalledReason.UPDATE,
+  typeof c.action.setBadgeTextColor,
+  typeof c.nothing,
+].join(","));
+"#
+        .replace("__COMPAT__", COMPAT_JS);
+        let file = std::env::temp_dir().join(format!("hush-compat-test-{}.js", std::process::id()));
+        std::fs::write(&file, harness).unwrap();
+        let out = std::process::Command::new(jsc).arg(&file).output().unwrap();
+        std::fs::remove_file(&file).ok();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "function,function,true,true,true,bound,undefined,true,update,function,undefined",
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn native_sleep() {
+        assert_eq!(native_sleep_secs(Some("sleep")), Some(10.0));
+        assert_eq!(native_sleep_secs(Some("copyToClipboard")), None);
+        assert_eq!(native_sleep_secs(None), None);
+    }
 
     #[test]
     fn uuid() {
