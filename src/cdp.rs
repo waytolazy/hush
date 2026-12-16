@@ -409,6 +409,9 @@ pub fn eval_body(expr: &str, by_value: bool, as_statements: bool) -> String {
 /// The JSON text the script above returned -> the result of `Runtime.evaluate`.
 pub fn eval_result(text: &str) -> Result<Value, CdpErr> {
     let v: Value = serde_json::from_str(text).map_err(|_| err(-32000, "Could not read the result of the script"))?;
+    if v.get("restricted").is_some() {
+        return Err(err(-32000, "Cannot access contents of this page."));
+    }
     if let Some(t) = v.get("thrown") {
         return Ok(json!({
             "result": t,
@@ -440,7 +443,8 @@ struct Att {
     ext_tab: i64,
     port: u64,
     wv: usize,
-    pid: i32,
+    /// The web process last seen (0: none yet).
+    pid: Cell<i32>,
     page: bool,
     pressed: Cell<bool>,
     typed: Cell<bool>,
@@ -449,6 +453,9 @@ struct Att {
 
 struct PortEnt {
     port: Retained<WKWebExtensionMessagePort>,
+    /// The extension's folder name, and the host of its own pages.
+    ext: String,
+    own: String,
     /// extension tab id -> Hush tab id
     tabs: HashMap<i64, u64>,
 }
@@ -490,8 +497,8 @@ fn emit(port: u64, tab: i64, method: &str, params: Value) {
     send(port, &json!({ "ev": "event", "tabId": tab, "method": method, "params": params }));
 }
 
-/// `runtime.connectNative("hush.debugger")` from an extension that declares `debugger`.
-pub fn connect(port: &WKWebExtensionMessagePort, done: &block2::DynBlock<dyn Fn(*mut NSError)>) {
+/// `runtime.connectNative("hush.debugger")` from extension `ext` (whose pages are at `own`), which declares `debugger`.
+pub fn connect(port: &WKWebExtensionMessagePort, ext: &str, own: &str, done: &block2::DynBlock<dyn Fn(*mut NSError)>) {
     let id = NEXT_PORT.with(|n| { let v = n.get(); n.set(v + 1); v });
     let on_message = RcBlock::new(move |msg: *mut AnyObject, _e: *mut NSError| {
         let Some(v) = (unsafe { msg.as_ref() }).and_then(crate::nativemsg::object_to_json).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
@@ -502,8 +509,37 @@ pub fn connect(port: &WKWebExtensionMessagePort, done: &block2::DynBlock<dyn Fn(
         port.setMessageHandler(Some(&on_message));
         port.setDisconnectHandler(Some(&on_disconnect));
     }
-    PORTS.with(|p| p.borrow_mut().insert(id, PortEnt { port: port.retain(), tabs: HashMap::new() }));
+    PORTS.with(|p| p.borrow_mut().insert(id, PortEnt { port: port.retain(), ext: ext.to_string(), own: own.to_ascii_lowercase(), tabs: HashMap::new() }));
     done.call((std::ptr::null_mut(),));
+}
+
+/// Ends the connections of an extension that is being unloaded (its attachments with them).
+pub fn cancel_for(ext: &str) {
+    let ports: Vec<(u64, Retained<WKWebExtensionMessagePort>)> =
+        PORTS.with(|p| p.borrow().iter().filter(|(_, e)| e.ext == ext).map(|(k, e)| (*k, e.port.clone())).collect());
+    for (id, port) in ports {
+        drop_port(id);
+        unsafe { port.disconnect() };
+    }
+}
+
+/// Pages no debugger may read or drive, as Chrome keeps it off chrome:// pages and other extensions' pages:
+/// Hush's own `hush://` pages (their main world reaches the browser's message bridge) and any extension page but
+/// the debugging extension's own (`own`, its host).
+pub fn restricted(url: &str, own: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    match u.scheme() {
+        "hush" => true,
+        "webkit-extension" | "safari-web-extension" | "chrome-extension" => !u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(own)),
+        _ => false,
+    }
+}
+
+/// The same test, run by the page itself as `Runtime.evaluate`'s first statement: the web view's URL can already
+/// name the next page while the current one is still there.
+fn restricted_guard(own: &str) -> String {
+    let own = serde_json::to_string(own).unwrap_or_else(|_| "\"\"".into());
+    format!("if (location.protocol === 'hush:' || (/^(webkit|safari-web|chrome)-extension:$/.test(location.protocol) && location.host.toLowerCase() !== {own})) return JSON.stringify({{ restricted: true }});\n")
 }
 
 fn drop_port(id: u64) {
@@ -547,18 +583,26 @@ fn handle(port: u64, m: &Value) {
                 return reply(port, &id, Err(err(-32000, "Cannot access the tab: it was closed.")));
             };
             if dev() { eprintln!("hush: cdp tab {tab} {method}"); }
-            run(hid, t, wv, &method, params, Box::new(move |r| reply(port, &id, r)));
+            let own = PORTS.with(|p| p.borrow().get(&port).map(|e| e.own.clone())).unwrap_or_default();
+            let url = url_of(&wv);
+            if restricted(&url, &own) && (matches!(method.as_str(), "Runtime.evaluate" | "Page.captureScreenshot") || method.starts_with("Input.")) {
+                return reply(port, &id, Err(err(-32000, format!("Cannot access contents of url \"{url}\"."))));
+            }
+            run(hid, t, wv, &own, &method, params, Box::new(move |r| reply(port, &id, r)));
         }
         _ => reply(port, &id, Err(err(-32601, "unknown operation"))),
     }
 }
 
+/// Hush's tabs, in the window order extensions see (`windows.getAll()`: the private windows left out, the front
+/// window first, as `ext.rs`'s `openWindowsForExtensionContext` lists them), so that `Hint::window` means the same.
 fn candidates() -> (Vec<Cand>, Vec<Retained<HushTab>>) {
     let (mut cands, mut tabs) = (Vec::new(), Vec::new());
-    for (wi, w) in crate::app::windows().iter().enumerate() {
-        if w.is_private() {
-            continue;
-        }
+    let mut wins: Vec<_> = crate::app::windows().into_iter().filter(|w| !w.is_private()).collect();
+    if let Some(f) = crate::app::front_window() {
+        wins.sort_by_key(|w| !std::ptr::eq(&**w, &*f));
+    }
+    for (wi, w) in wins.iter().enumerate() {
         let active = w.active_tab();
         for (ti, t) in w.tabs().into_iter().enumerate() {
             cands.push(Cand { window: wi, index: ti, url: t.url(), title: t.title(), active: active.as_ref().is_some_and(|a| std::ptr::eq(&**a, &*t)) });
@@ -577,12 +621,19 @@ fn web_pid(wv: &WKWebView) -> i32 {
 }
 
 fn attach(port: u64, ext_tab: i64, hint: &Hint) -> Result<(), CdpErr> {
+    let Some(own) = PORTS.with(|p| p.borrow().get(&port).map(|e| (!e.tabs.contains_key(&ext_tab)).then(|| e.own.clone()))) else {
+        return Err(err(-32000, "The debugger connection closed."));
+    };
+    let Some(own) = own else { return Err(err(-32000, format!("Another debugger is already attached to the tab with id: {ext_tab}."))) };
     let (cands, tabs) = candidates();
     let i = pick(&cands, hint).map_err(|e| match e {
         PickError::NotFound => err(-32000, format!("No tab with id: {ext_tab}.")),
         PickError::Ambiguous => err(-32000, format!("Cannot attach to the tab with id: {ext_tab}: several tabs look the same to Hush.")),
     })?;
     let tab = &tabs[i];
+    if restricted(&tab.url(), &own) {
+        return Err(err(-32000, format!("Cannot access contents of url \"{}\".", tab.url())));
+    }
     let hid = tab.ivars().id;
     if ATT.with(|a| a.borrow().contains_key(&hid)) {
         return Err(err(-32000, format!("Another debugger is already attached to the tab with id: {ext_tab}.")));
@@ -597,7 +648,7 @@ fn attach(port: u64, ext_tab: i64, hint: &Hint) -> Result<(), CdpErr> {
             ext_tab,
             port,
             wv: Retained::as_ptr(&wv) as usize,
-            pid: web_pid(&wv),
+            pid: Cell::new(web_pid(&wv)),
             page: false,
             pressed: Cell::new(false),
             typed: Cell::new(false),
@@ -642,15 +693,18 @@ fn start_timer() {
     TIMER.with(|x| *x.borrow_mut() = Some(t));
 }
 
-/// Detaches what is gone: a closed or discarded tab, or one whose web process changed (a cross-process
-/// navigation or a crash).
+/// Detaches what is gone: a closed or discarded tab, or one whose web process went away (a crash). A new web
+/// process alone (WebKit swaps processes on cross-site navigations) keeps the debugger attached, as in Chrome.
 fn sweep() {
     let gone: Vec<u64> = ATT.with(|a| {
         a.borrow().iter().filter(|(_, x)| {
             let Some(t) = x.tab.load() else { return true };
             let in_window = t.window().is_some_and(|w| w.index_of(&t).is_some());
             let Some(wv) = t.webview() else { return true };
-            !in_window || Retained::as_ptr(&wv) as usize != x.wv || web_pid(&wv) != x.pid
+            let pid = web_pid(&wv);
+            let crashed = pid == 0 && x.pid.get() != 0;
+            if pid != 0 { x.pid.set(pid); }
+            !in_window || Retained::as_ptr(&wv) as usize != x.wv || crashed
         }).map(|(k, _)| *k).collect()
     });
     for h in gone {
@@ -722,7 +776,7 @@ fn handle_dialog(hid: u64, p: &Value) -> Result<Value, CdpErr> {
 
 type Finish = Box<dyn FnOnce(Result<Value, CdpErr>)>;
 
-fn run(hid: u64, tab: Retained<HushTab>, wv: Retained<WKWebView>, method: &str, p: Value, done: Finish) {
+fn run(hid: u64, tab: Retained<HushTab>, wv: Retained<WKWebView>, own: &str, method: &str, p: Value, done: Finish) {
     match method {
         "Page.enable" | "Page.disable" => {
             ATT.with(|a| a.borrow_mut().get_mut(&hid).map(|x| x.page = method == "Page.enable"));
@@ -740,7 +794,7 @@ fn run(hid: u64, tab: Retained<HushTab>, wv: Retained<WKWebView>, method: &str, 
             Ok(s) => screenshot(&wv, s, done),
             Err(e) => done(Err(e)),
         },
-        "Runtime.evaluate" => evaluate(&wv, &p, done),
+        "Runtime.evaluate" => evaluate(&wv, own, &p, done),
         "Input.dispatchMouseEvent" => match parse_mouse(&p) {
             Ok(m) => mouse(hid, &wv, m, done),
             Err(e) => done(Err(e)),
@@ -845,11 +899,12 @@ pub fn is_csp_eval_block(text: &str) -> bool {
     })
 }
 
-fn evaluate(wv: &WKWebView, p: &Value, done: Finish) {
+fn evaluate(wv: &WKWebView, own: &str, p: &Value, done: Finish) {
     let Some(expr) = p.get("expression").and_then(Value::as_str) else { return done(Err(bad_params("'expression'"))) };
     let by_value = p.get("returnByValue").and_then(Value::as_bool).unwrap_or(false);
     let await_promise = p.get("awaitPromise").and_then(Value::as_bool).unwrap_or(false);
     let expr = expr.to_string();
+    let guard = restricted_guard(own);
     let done = RefCell::new(Some(done));
     let finish = std::rc::Rc::new(move |text: Result<String, String>| {
         if let Some(d) = done.borrow_mut().take() {
@@ -860,9 +915,9 @@ fn evaluate(wv: &WKWebView, p: &Value, done: Finish) {
         }
     });
     // Statements, the way a console runs them: through `eval`. A strict page refuses that, and then the script runs
-    // in Hush's own world instead (it sees the DOM, but not the page's own variables).
+    // in a world of its own instead (it sees the DOM, but not the page's own variables, nor Hush's scripts).
     let run_stmts = {
-        let (wv, expr, finish) = (wv.retain(), expr.clone(), finish.clone());
+        let (wv, expr, finish, guard) = (wv.retain(), expr.clone(), finish.clone(), guard.clone());
         move || {
             let args = |expr: &str| -> Retained<NSDictionary<NSString, AnyObject>> {
                 let src = NSString::from_str(expr);
@@ -870,7 +925,7 @@ fn evaluate(wv: &WKWebView, p: &Value, done: Finish) {
                 let (s, a): (&AnyObject, &AnyObject) = (&src, &aw);
                 NSDictionary::from_slices(&[&*NSString::from_str("__src"), &*NSString::from_str("__aw")], &[s, a])
             };
-            let body = eval_body(&expr, by_value, true);
+            let body = format!("{guard}{}", eval_body(&expr, by_value, true));
             let (wv2, a2, body2, finish2) = (wv.clone(), args(&expr), body.clone(), finish.clone());
             call_async(&wv, &body, Some(&args(&expr)), false, move |r| match r {
                 Ok(t) if is_csp_eval_block(&t) => call_async(&wv2, &body2, Some(&a2), true, move |r| finish2(r.map_err(|e| e.1))),
@@ -879,7 +934,7 @@ fn evaluate(wv: &WKWebView, p: &Value, done: Finish) {
         }
     };
     let (finish2, wv2) = (finish.clone(), wv.retain());
-    call_async(&wv2, &eval_body(&expr, by_value, false), None, false, move |r| match r {
+    call_async(&wv2, &format!("{guard}{}", eval_body(&expr, by_value, false)), None, false, move |r| match r {
         Ok(t) => finish2(Ok(t)),
         // Not an expression (a script, or a `{ ... }` block).
         Err((true, _)) => run_stmts(),
@@ -887,7 +942,8 @@ fn evaluate(wv: &WKWebView, p: &Value, done: Finish) {
     });
 }
 
-/// Runs `body` as an async function in the page world (or Hush's own, `client`). The callback gets the string it
+/// Runs `body` as an async function in the page world (or, `client`, in `hush-cdp`: a world only these scripts use,
+/// not the default client world, where Hush's own scripts run). The callback gets the string it
 /// returned, or `(was a JavaScript exception, message)`: with our own try/catch around it, one means the script
 /// did not parse.
 fn call_async(wv: &WKWebView, body: &str, args: Option<&NSDictionary<NSString, AnyObject>>, client: bool, f: impl FnOnce(Result<String, (bool, String)>) + 'static) {
@@ -908,7 +964,7 @@ fn call_async(wv: &WKWebView, body: &str, args: Option<&NSDictionary<NSString, A
         }
     });
     unsafe {
-        let world = if client { WKContentWorld::defaultClientWorld(mtm()) } else { WKContentWorld::pageWorld(mtm()) };
+        let world = if client { WKContentWorld::worldWithName(&NSString::from_str("hush-cdp"), mtm()) } else { WKContentWorld::pageWorld(mtm()) };
         wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(&NSString::from_str(body), args, None, &world, Some(&block));
     }
 }
@@ -1113,6 +1169,8 @@ fn key(hid: u64, wv: &WKWebView, k: Key) -> Result<(), CdpErr> {
         ty, CGPoint::new(0.0, 0.0), flags, now(), win, None, &s, &u, k.repeat, code,
     ) else { return Err(err(-32000, "Could not create the key event.")) };
     if k.kind == KeyKind::Up {
+        // A keyDown that typed its text and had no `char` after it must not swallow a later `char`.
+        ATT.with(|a| a.borrow().get(&hid).map(|x| x.typed.set(false)));
         wv.keyUp(&ev);
     } else {
         if !text.is_empty() && special.is_none() {
@@ -1278,6 +1336,23 @@ mod tests {
         assert!(!is_csp_eval_block(r#"{"thrown":{"className":"EvalError","description":"EvalError: other"}}"#));
         assert!(!is_csp_eval_block(r#"{"ok":{"type":"number","value":1}}"#));
         assert!(!is_csp_eval_block("garbage"));
+    }
+
+    #[test]
+    fn hush_pages_and_other_extensions_pages_are_off_limits() {
+        let own = "abcdefghijklmnopabcdefghijklmnop";
+        assert!(restricted("hush://newtab", own));
+        assert!(restricted("hush://search?q=x", own));
+        assert!(restricted("webkit-extension://pppppppppppppppppppppppppppppppp/vault.html", own));
+        assert!(restricted("webkit-extension://1c2b-3d/popup.html", own));
+        assert!(!restricted(&format!("webkit-extension://{own}/sidepanel.html"), own));
+        assert!(!restricted(&format!("webkit-extension://{}/x", own.to_uppercase()), own));
+        for ok in ["https://example.com/", "http://127.0.0.1:8000/", "about:blank", "data:text/html,x", ""] {
+            assert!(!restricted(ok, own), "{ok}");
+        }
+        let g = restricted_guard(own);
+        assert!(g.contains("'hush:'") && g.contains(&format!("\"{own}\"")) && g.ends_with('\n'));
+        assert!(eval_result(r#"{"restricted":true}"#).is_err());
     }
 
     #[test]

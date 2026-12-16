@@ -473,13 +473,28 @@ fn side_panel_request(msg: &AnyObject, x: &WKWebExtensionContext) -> bool {
 /// `{op: "launchWebAuthFlow", json, host}` from the shim's `identity` stub: see `identity.rs`.
 fn identity_request(msg: &AnyObject, x: &WKWebExtensionContext, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
     let who = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| (l.id.clone(), l.name.clone())));
-    let (Some((id, name)), Some("launchWebAuthFlow"), Some(json)) = (who, ns_dict_string(msg, "op").as_deref(), ns_dict_string(msg, "json")) else {
+    // Only an extension that asks for `identity` (any other one with nativeMessaging could reach this id too).
+    let (Some((id, name)), Some("launchWebAuthFlow"), Some(json)) = (who.filter(|(id, _)| declares(id, "identity")), ns_dict_string(msg, "op").as_deref(), ns_dict_string(msg, "json")) else {
         let r = reply_copy(reply);
         r.call((ptr::null_mut(), Retained::as_ptr(&crate::nativemsg::ns_error("Unsupported identity request.")) as *mut NSError));
         return;
     };
-    let cid = chrome_id_of(x);
-    crate::identity::launch(&id, &name, cid.as_deref(), &json, &ns_dict_string(msg, "host").unwrap_or_default(), reply);
+    crate::identity::launch(&id, &name, &redirect_label(&id, x), &json, reply);
+}
+
+/// The `<label>` of the extension's `https://<label>.chromiumapp.org/` redirect, decided by Hush and never taken
+/// from the message (an extension could otherwise name another extension's id and be handed its sign-in codes):
+/// its Chrome id (which is also its runtime id, what `getRedirectURL` uses); else its runtime id; but for a folder
+/// named like a Chrome id whose manifest `key` stands for another one, the id of that key (the folder name is not
+/// to be trusted there).
+fn redirect_label(id: &str, x: &WKWebExtensionContext) -> String {
+    if let Some(cid) = chrome_id_of(x) { return cid; }
+    if !is_chrome_id(id) { return ext_host(id); }
+    let key = std::fs::read_to_string(ext_dir().join(id).join("manifest.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|m| m.get("key").and_then(|k| k.as_str()).map(String::from));
+    // An unreadable key: no label, and `launch` refuses the flow.
+    key.and_then(|k| crate::nativemsg::id_from_key(&k)).unwrap_or_default()
 }
 
 fn ns_dict_string(msg: &AnyObject, key: &str) -> Option<String> {
@@ -1433,6 +1448,7 @@ pub fn toggle_enabled(id: &str) {
 fn unload(id: &str) -> Option<usize> {
     let ctx = find(id)?;
     crate::identity::cancel_for(id);
+    crate::cdp::cancel_for(id);
     // Close its side-panel popover first, without telling WebKit to close the popup: once the context is
     // unloaded its action is gone, and `closePopup` on it from the popover's close callback crashed.
     let panel = PANEL.with(|p| {
@@ -1585,9 +1601,9 @@ define_class!(
             // The debugger bridge is answered in-process, before any host lookup, and only for an extension that
             // declares `debugger`.
             if unsafe { port.applicationIdentifier() }.is_some_and(|a| a.to_string() == crate::cdp::APP) {
-                let ok = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| l.id.clone())).is_some_and(|id| declares(&id, "debugger"));
-                if ok {
-                    crate::cdp::connect(port, done);
+                let id = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| l.id.clone())).filter(|id| declares(id, "debugger"));
+                if let Some(id) = id {
+                    crate::cdp::connect(port, &id, &ext_host(&id), done);
                 } else {
                     done.call((Retained::as_ptr(&crate::nativemsg::ns_error("This extension does not have the debugger permission.")) as *mut NSError,));
                 }

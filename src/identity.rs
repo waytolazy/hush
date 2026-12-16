@@ -133,7 +133,11 @@ define_class!(
             let Some(label) = label else { return decide.call((WKNavigationActionPolicy::Cancel,)) };
             if is_redirect(&url, &label) {
                 decide.call((WKNavigationActionPolicy::Cancel,));
-                finish(id, Ok(url));
+                // Only the page itself answers: a frame inside it (an ad, a widget) could otherwise hand the
+                // extension a code of its own making.
+                if unsafe { action.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() }) {
+                    finish(id, Ok(url));
+                }
             } else if matches!(url.split(':').next(), Some("http" | "https" | "about" | "blob" | "data")) {
                 decide.call((WKNavigationActionPolicy::Allow,));
             } else {
@@ -239,10 +243,10 @@ fn fail(reply: &RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>, msg: &str) {
 }
 
 /// Starts a flow for extension `ext` (`name` for the window). `label` is the part of the redirect host before
-/// `.chromiumapp.org`: the Chrome id of the extension when it has one, else what the extension itself computed.
-pub fn launch(ext: &str, name: &str, chrome_id: Option<&str>, json: &str, claimed_label: &str, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+/// `.chromiumapp.org`, which Hush decides (`ext::redirect_label`), never the extension.
+pub fn launch(ext: &str, name: &str, label: &str, json: &str, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
     let reply = reply.copy();
-    let label = chrome_id.map(String::from).unwrap_or_else(|| claimed_label.to_string());
+    let label = label.to_string();
     let opts = match parse_options(json) {
         Ok(o) if valid_label(&label) => o,
         Ok(_) => return fail(&reply, ERR_URL),
