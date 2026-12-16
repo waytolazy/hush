@@ -551,7 +551,8 @@ fn stand_in(msg: &AnyObject, x: &WKWebExtensionContext, reply: &block2::DynBlock
     let id = LOADED.with(|l| l.borrow().iter().find(|l| ptr::eq(&*l.ctx, x)).map(|l| l.id.clone())).unwrap_or_default();
     let reply = reply_copy(reply);
     let fail = |r: &RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>| {
-        let err = NSError::new(1, ns_string!("HushNativeMessaging"));
+        // Chrome's text, which extensions match ("not found") to tell that no host is installed.
+        let err = crate::nativemsg::ns_error(&crate::nativemsg::NmError::NotFound.message());
         r.call((ptr::null_mut(), Retained::as_ptr(&err) as *mut NSError));
     };
     match cmd.as_deref() {
@@ -1615,9 +1616,14 @@ define_class!(
                 identity_request(msg, x, reply);
                 return;
             }
+            // A real host only when one is installed under that name. Otherwise the stand-in answers, paced:
+            // Bitwarden's Chrome build runs its Safari code under Hush's Safari user agent and loops on `sleep`
+            // to `com.bitwarden.desktop`, which has no host; an instant "not found" spun it at 100% CPU.
             if let Some(cid) = chrome_id_of(x).filter(|id| may_message_natively(id)) {
-                crate::nativemsg::send_once(msg, app.as_deref(), Some(&cid), reply);
-                return;
+                if app.as_deref().is_some_and(|name| crate::nativemsg::has_host(name, &cid)) {
+                    crate::nativemsg::send_once(msg, app.as_deref(), Some(&cid), reply);
+                    return;
+                }
             }
             stand_in(msg, x, reply);
         }

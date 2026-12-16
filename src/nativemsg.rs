@@ -392,6 +392,12 @@ fn host_gone(id: u64, why: NmError) {
 
 /// One message, one reply (`runtime.sendNativeMessage`): starts the host, writes the message, waits for the
 /// first reply message, closes the host. `reply` is WebKit's reply handler.
+/// Whether `name` resolves to a host this extension may start (same checks as a real send).
+pub fn has_host(name: &str, chrome_id: &str) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    find_host(name, chrome_id, &search_dirs(Path::new(&home))).is_ok()
+}
+
 pub fn send_once(message: &AnyObject, name: Option<&str>, chrome_id: Option<&str>, reply: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
     let fail = |e: NmError| {
         if dev() { eprintln!("hush: native send failed: {e:?}"); }
