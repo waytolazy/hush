@@ -107,8 +107,11 @@
         if (!details || typeof details !== "object") throw new TypeError("Invalid value for argument 1.");
         const d = { url: details.url, interactive: !!details.interactive };
         for (const k of ["abortOnLoadForNonInteractive", "timeoutMsForNonInteractive"]) if (details[k] !== undefined) d[k] = details[k];
+        // WebKit puts "Invalid call to runtime.sendNativeMessage()." in front of the error text.
         return Promise.resolve(native.runtime.sendNativeMessage("hush.identity", { op: "launchWebAuthFlow", json: JSON.stringify(d), host: chromeId() }))
-          .then((r) => r && r.url, (e) => { throw new Error((e && e.message) || String(e)); });
+          .then((r) => r && r.url, (e) => {
+            throw new Error(String((e && e.message) || e).replace(/^Invalid call to runtime\.sendNativeMessage\(\)\.\s*/, ""));
+          });
       };
       return {
         getRedirectURL: redirect,

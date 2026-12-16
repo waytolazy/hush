@@ -249,6 +249,7 @@ fn prepare(dir: &Path, access: &SiteAccess) {
             }
         }
     }
+    changed |= add_bridge_permission(&mut m);
     if changed {
         if let Ok(out) = serde_json::to_vec_pretty(&m) { write_atomic(&mpath, &out); }
     }
@@ -473,7 +474,26 @@ fn declares(id: &str, perm: &str) -> bool {
 }
 
 fn manifest_declares(m: &serde_json::Value, perm: &str) -> bool {
-    string_list(m, "permissions").iter().any(|p| p == perm)
+    // What `add_bridge_permission` put there is Hush's, not something the extension asked for.
+    !string_list(m, "_hush_added_permissions").iter().any(|p| p == perm) && string_list(m, "permissions").iter().any(|p| p == perm)
+}
+
+/// WebKit gives an extension `runtime.sendNativeMessage` only with the `nativeMessaging` permission, and Hush
+/// answers its own calls (`hush.identity`) over it. An extension that asks for `identity` gets the permission
+/// added, noted in `_hush_added_permissions` so that `declares` still says what it really asked for, and
+/// real native messaging hosts stay out of its reach. True when the manifest changed.
+fn add_bridge_permission(m: &mut serde_json::Value) -> bool {
+    let asked = |m: &serde_json::Value| string_list(m, "permissions");
+    if !asked(m).iter().any(|p| p == "identity") || asked(m).iter().any(|p| p == "nativeMessaging") {
+        return false;
+    }
+    let Some(o) = m.as_object_mut() else { return false };
+    if let Some(serde_json::Value::Array(perms)) = o.get_mut("permissions") {
+        perms.push(serde_json::json!("nativeMessaging"));
+        o.insert("_hush_added_permissions".into(), serde_json::json!(["nativeMessaging"]));
+        return true;
+    }
+    false
 }
 
 /// Answers for an extension with no real host behind it (a Safari app extension; Hush loads those without
@@ -1678,7 +1698,7 @@ const native = {
     sendNativeMessage(app, msg) {
       sent.push(app + " " + JSON.stringify(msg));
       const d = JSON.parse(msg.json);
-      return d.url.includes("deny") ? Promise.reject(new Error("The user did not approve access.")) : Promise.resolve({ url: "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/cb?code=xyz" });
+      return d.url.includes("deny") ? Promise.reject(new Error("Invalid call to runtime.sendNativeMessage(). The user did not approve access.")) : Promise.resolve({ url: "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/cb?code=xyz" });
     },
   },
 };
@@ -2177,6 +2197,22 @@ setTimeout(tick, 0);
         assert_eq!(std::fs::read_to_string(d.0.join("onboarding.html")).unwrap(), before);
         assert_eq!(before.matches("hush-compat.js").count(), 1);
         assert!(before.starts_with("<!doctype html><html><head><script src=\"/hush-compat.js\"></script>"));
+    }
+
+    #[test]
+    fn identity_extensions_get_the_bridge_permission_but_not_real_native_hosts() {
+        let mut m: serde_json::Value = serde_json::from_str(r#"{"permissions": ["storage", "identity"]}"#).unwrap();
+        assert!(add_bridge_permission(&mut m));
+        assert!(string_list(&m, "permissions").contains(&"nativeMessaging".to_string()));
+        assert!(!manifest_declares(&m, "nativeMessaging"), "Hush's own permission must not unlock native hosts");
+        assert!(manifest_declares(&m, "identity"));
+        // Idempotent, and an extension that really asks for it, or doesn't use identity, is left alone.
+        assert!(!add_bridge_permission(&mut m));
+        let mut real: serde_json::Value = serde_json::from_str(r#"{"permissions": ["identity", "nativeMessaging"]}"#).unwrap();
+        assert!(!add_bridge_permission(&mut real) && manifest_declares(&real, "nativeMessaging"));
+        let mut none: serde_json::Value = serde_json::from_str(r#"{"permissions": ["storage"]}"#).unwrap();
+        assert!(!add_bridge_permission(&mut none));
+        assert!(string_list(&none, "_hush_added_permissions").is_empty());
     }
 
     #[test]
