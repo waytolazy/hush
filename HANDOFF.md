@@ -10,7 +10,7 @@ A native Rust (objc2) macOS browser using WebKit. Black (OLED) UI copied from th
   - `HUSH_DEV_SCRIPT2` takes the same steps and runs after 22s. Steps: `open:<url>`, `popup:<ext-id>`, `options:<ext-id>`, `popupstate:<ext-id>`, `sitedata:` (print sites with stored data), `js:<code>` (run in the active tab), `action:<selector:>` (send a menu action), `menu:` (print the Privacy menu with checkmarks), `quit:`.
   - `HUSH_EXT_UA` overrides the extension user agent.
   - With `HUSH_DEV_SCRIPT` set, the extension shim sends errors to `http://127.0.0.1:8765` (log server: `/tmp/extlog/server.py`). An extension whose CSP `connect-src` doesn't list that address blocks the log: add it to the test copy's manifest to see errors. `loading background` with no `background ok` after it means the background script died at startup.
-- Screenshot the Hush window: `/tmp/hshot <name>` writes `target/<name>.png`. Uses `/tmp/winid`, a Swift helper that finds the window ID.
+- Screenshots without Screen Recording permission: dev steps `size:<w>x<h>`, `wait:<secs>`, `shot:<file.png>` (front window, its popovers included) and `shotlast:<file.png>` (newest window, e.g. after `private:<url>`); `src/devshot.rs` renders the window's layers and draws each web view's snapshot over its frame. README screenshots were made this way (profile `readme`, own bundle id).
 
 ## Done and verified
 - UI matching the reference: tab strip, URL bar, bookmarks bar, new tab page with "Add shortcut", find bar, downloads, menus and shortcuts.
