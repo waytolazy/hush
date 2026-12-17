@@ -2,6 +2,7 @@ mod app;
 mod bench;
 mod bookmarkbar;
 mod cdp;
+mod devshot;
 mod ext;
 mod extnav;
 mod favicon;

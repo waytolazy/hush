@@ -415,51 +415,81 @@ pub fn bookmarks_changed() {
 }
 
 /// Dev-only: HUSH_DEV_SCRIPT="popup:<ext-id>;open:<url>;sitedata:;quit:" runs after 12s,
-/// HUSH_DEV_SCRIPT2 (same steps) after 22s.
+/// HUSH_DEV_SCRIPT2 (same steps) after 22s. `wait:<secs>` delays the steps after it,
+/// `shot:<path.png>` writes a screenshot of the front window (`devshot`; `shotlast:` the newest window),
+/// `size:<w>x<h>` resizes it, `private:<url>` opens a private window.
 fn dev_script() {
     for (var, secs) in [("HUSH_DEV_SCRIPT", 12.0), ("HUSH_DEV_SCRIPT2", 22.0)] {
         let Ok(script) = std::env::var(var) else { continue };
-        let block = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
-            for step in script.split(';') {
-                let Some(w) = front_window() else { return };
-                match step.split_once(':') {
-                    Some(("popup", id)) => if let Some(t) = w.active_tab() { crate::ext::perform_action(id, &t) },
-                    Some(("open", u)) => w.open_in_new_tab(u, true),
-                    Some(("options", id)) => crate::ext::open_options(id),
-                    Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
-                    Some(("sitedata", _)) => crate::privacy::print_site_data(),
-                    Some(("js", code)) => if let Some(wv) = w.active_webview() {
-                        let print = RcBlock::new(|r: *mut AnyObject, e: *mut NSError| {
-                            let r = unsafe { r.as_ref() }.map(|o| o.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_else(|| format!("{o:?}")));
-                            let e = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
-                            eprintln!("hush: js result={r:?} err={e:?}");
-                        });
-                        unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(code), Some(&print)) }
-                    },
-                    Some(("action", a)) => {
-                        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-                        let sel = Sel::register(&std::ffi::CString::new(a).unwrap());
-                        let ok = unsafe { app.sendAction_to_from(sel, None, None) };
-                        eprintln!("hush: action {a} handled={ok}");
+        dev_steps_after(secs, script.split(';').map(String::from).collect());
+    }
+}
+
+fn dev_steps_after(secs: f64, steps: Vec<String>) {
+    let steps = RefCell::new(Some(steps));
+    let block = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+        if let Some(s) = steps.borrow_mut().take() {
+            run_dev_steps(s);
+        }
+    });
+    unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+}
+
+fn run_dev_steps(steps: Vec<String>) {
+    let mtm = MainThreadMarker::new().unwrap();
+    for (i, step) in steps.iter().enumerate() {
+        let Some(w) = front_window() else { return };
+        match step.split_once(':') {
+            Some(("wait", secs)) => return dev_steps_after(secs.parse().unwrap_or(1.0), steps[i + 1..].to_vec()),
+            Some((kind @ ("shot" | "shotlast"), path)) => {
+                let target = if kind == "shotlast" { windows().last().cloned().unwrap_or(w) } else { w };
+                let rest = steps[i + 1..].to_vec();
+                return crate::devshot::shot(target.window(), path.to_string(), move || run_dev_steps(rest));
+            }
+            Some(("private", u)) => {
+                let p = new_window(mtm, true, false);
+                p.window().setFrame_display(w.window().frame(), true);
+                p.open_in_new_tab(u, true);
+                p.show();
+            }
+            Some(("size", wh)) => if let Some((a, b)) = wh.split_once('x').and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?))) {
+                let (nw, f) = (w.window(), w.window().frame());
+                nw.setFrame_display(NSRect::new(NSPoint::new(f.origin.x, f.origin.y + f.size.height - b), NSSize::new(a, b)), true);
+            },
+            Some(("popup", id)) => if let Some(t) = w.active_tab() { crate::ext::perform_action(id, &t) },
+            Some(("open", u)) => w.open_in_new_tab(u, true),
+            Some(("options", id)) => crate::ext::open_options(id),
+            Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
+            Some(("sitedata", _)) => crate::privacy::print_site_data(),
+            Some(("js", code)) => if let Some(wv) = w.active_webview() {
+                let print = RcBlock::new(|r: *mut AnyObject, e: *mut NSError| {
+                    let r = unsafe { r.as_ref() }.map(|o| o.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_else(|| format!("{o:?}")));
+                    let e = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
+                    eprintln!("hush: js result={r:?} err={e:?}");
+                });
+                unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(code), Some(&print)) }
+            },
+            Some(("action", a)) => {
+                let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+                let sel = Sel::register(&std::ffi::CString::new(a).unwrap());
+                let ok = unsafe { app.sendAction_to_from(sel, None, None) };
+                eprintln!("hush: action {a} handled={ok}");
+            }
+            Some(("menu", _)) => {
+                let m = overflow_menu(MainThreadMarker::new().unwrap(), false);
+                let privacy = m.itemWithTitle(ns_string!("Privacy")).and_then(|i| i.submenu());
+                if let Some(p) = privacy {
+                    p.update();
+                    for i in p.itemArray().iter() {
+                        if i.isSeparatorItem() { continue; }
+                        let sub = i.submenu().map(|sm| sm.itemArray().iter().map(|x| x.title().to_string()).collect::<Vec<_>>());
+                        eprintln!("hush: menu [{}] {} enabled={} {:?}", if i.state() == objc2_app_kit::NSControlStateValueOn { "x" } else { " " }, i.title(), i.isEnabled(), sub.unwrap_or_default());
                     }
-                    Some(("menu", _)) => {
-                        let m = overflow_menu(MainThreadMarker::new().unwrap(), false);
-                        let privacy = m.itemWithTitle(ns_string!("Privacy")).and_then(|i| i.submenu());
-                        if let Some(p) = privacy {
-                            p.update();
-                            for i in p.itemArray().iter() {
-                                if i.isSeparatorItem() { continue; }
-                                let sub = i.submenu().map(|sm| sm.itemArray().iter().map(|x| x.title().to_string()).collect::<Vec<_>>());
-                                eprintln!("hush: menu [{}] {} enabled={} {:?}", if i.state() == objc2_app_kit::NSControlStateValueOn { "x" } else { " " }, i.title(), i.isEnabled(), sub.unwrap_or_default());
-                            }
-                        }
-                    }
-                    Some(("quit", _)) => NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).terminate(None),
-                    _ => {}
                 }
             }
-        });
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+            Some(("quit", _)) => NSApplication::sharedApplication(mtm).terminate(None),
+            _ => {}
+        }
     }
 }
 
