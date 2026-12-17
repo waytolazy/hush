@@ -175,16 +175,15 @@ impl BookmarkBar {
 
     /// Lay out items for the current width. Call after resize or bookmark changes.
     pub fn rebuild(&self) {
-        let root = store::bookmarks();
+        let labels: Vec<String> = store::with_bookmarks(|root| root.children.iter().map(label).collect());
         let font = ui::font(13.0);
         let width = self.bounds().size.width;
         let h = self.bounds().size.height;
         let mut items = vec![Item { rect: rect(6.0, (h - 24.0) / 2.0, 28.0, 24.0), path: vec![] }];
         let mut x = 40.0;
         let mut overflow = None;
-        for (i, b) in root.children.iter().enumerate() {
-            let label = label(b);
-            let w = PAD + 16.0 + if label.is_empty() { 0.0 } else { ICON_GAP + ui::text_width(&label, &font).min(150.0) } + PAD;
+        for (i, text) in labels.iter().enumerate() {
+            let w = PAD + 16.0 + if text.is_empty() { 0.0 } else { ICON_GAP + ui::text_width(text, &font).min(150.0) } + PAD;
             if x + w > width - 34.0 {
                 overflow = Some((rect(width - 30.0, (h - 24.0) / 2.0, 24.0, 24.0), i));
                 break;
@@ -215,7 +214,7 @@ impl BookmarkBar {
         if path.is_empty() {
             return None;
         }
-        get(&store::bookmarks(), &path).cloned()
+        store::with_bookmarks(|root| get(root, &path).cloned())
     }
 
     fn click(&self, e: &NSEvent, right: bool) {
@@ -339,8 +338,11 @@ impl BookmarkBar {
     }
 
     fn draw(&self) {
+        store::with_bookmarks(|root| self.draw_items(root));
+    }
+
+    fn draw_items(&self, root: &Bookmark) {
         let items = self.ivars().items.borrow();
-        let root = store::bookmarks();
         let font = ui::font(13.0);
         let hover = self.ivars().hover.get();
         for (i, it) in items.iter().enumerate() {
@@ -353,7 +355,7 @@ impl BookmarkBar {
                 }
                 continue;
             }
-            let Some(b) = get(&root, &it.path) else { continue };
+            let Some(b) = get(root, &it.path) else { continue };
             let icon_r = rect(it.rect.origin.x + PAD, it.rect.origin.y + 4.0, 16.0, 16.0);
             let img = if b.is_folder() {
                 ui::symbol("folder", 13.0, c::ICON)

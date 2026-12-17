@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::ptr;
 
 use block2::RcBlock;
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::rc::{Allocated, Retained, Weak};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
@@ -38,6 +38,8 @@ pub fn safari_ua_suffix() -> String {
     }).clone())
 }
 const IDLE_DISCARD_SECS: f64 = 20.0 * 60.0;
+/// The longest the first pages of a launch wait for the enabled extensions to load.
+const EXTENSION_WAIT_SECS: f64 = 0.3;
 
 pub struct Download {
     pub name: String,
@@ -63,6 +65,9 @@ thread_local! {
 
 struct Shared {
     ucc: Retained<WKUserContentController>,
+    /// The private windows' own content controller: Hush's scripts and the blocker, none of the
+    /// extensions' content scripts (WebKit puts those on the one the tabs of an extension share).
+    private_ucc: Retained<WKUserContentController>,
     store: Retained<WKWebsiteDataStore>,
     scheme: Retained<SchemeHandler>,
     downloads: Retained<DownloadDelegate>,
@@ -120,11 +125,16 @@ define_class!(
             if !store::settings().imported_helium {
                 crate::import::run_first_time(mtm);
             }
-            // Load the first pages only once the blocker is attached (lookup or compile is async).
+            // Load the first pages only once the blocker is attached (lookup or compile is async), and the
+            // extensions are loaded (briefly waited for): a page that starts loading before an extension
+            // is there misses its content scripts at document start.
             crate::privacy::when_ready(move || {
-                restore_session(mtm);
-                let pending: Vec<String> = STATE.with(|s| { let mut s = s.borrow_mut(); s.launched = true; std::mem::take(&mut s.pending_urls) });
-                for u in pending { open_url_anywhere(mtm, &u); }
+                crate::ext::when_loaded(EXTENSION_WAIT_SECS, move || {
+                    restore_session(mtm);
+                    let pending: Vec<String> = STATE.with(|s| { let mut s = s.borrow_mut(); s.launched = true; std::mem::take(&mut s.pending_urls) });
+                    for u in pending { open_url_anywhere(mtm, &u); }
+                    crate::bench::start();
+                });
             });
             start_timers(mtm);
             dev_script();
@@ -405,51 +415,81 @@ pub fn bookmarks_changed() {
 }
 
 /// Dev-only: HUSH_DEV_SCRIPT="popup:<ext-id>;open:<url>;sitedata:;quit:" runs after 12s,
-/// HUSH_DEV_SCRIPT2 (same steps) after 22s.
+/// HUSH_DEV_SCRIPT2 (same steps) after 22s. `wait:<secs>` delays the steps after it,
+/// `shot:<path.png>` writes a screenshot of the front window (`devshot`; `shotlast:` the newest window),
+/// `size:<w>x<h>` resizes it, `private:<url>` opens a private window.
 fn dev_script() {
     for (var, secs) in [("HUSH_DEV_SCRIPT", 12.0), ("HUSH_DEV_SCRIPT2", 22.0)] {
         let Ok(script) = std::env::var(var) else { continue };
-        let block = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
-            for step in script.split(';') {
-                let Some(w) = front_window() else { return };
-                match step.split_once(':') {
-                    Some(("popup", id)) => if let Some(t) = w.active_tab() { crate::ext::perform_action(id, &t) },
-                    Some(("open", u)) => w.open_in_new_tab(u, true),
-                    Some(("options", id)) => crate::ext::open_options(id),
-                    Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
-                    Some(("sitedata", _)) => crate::privacy::print_site_data(),
-                    Some(("js", code)) => if let Some(wv) = w.active_webview() {
-                        let print = RcBlock::new(|r: *mut AnyObject, e: *mut NSError| {
-                            let r = unsafe { r.as_ref() }.map(|o| o.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_else(|| format!("{o:?}")));
-                            let e = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
-                            eprintln!("hush: js result={r:?} err={e:?}");
-                        });
-                        unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(code), Some(&print)) }
-                    },
-                    Some(("action", a)) => {
-                        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-                        let sel = Sel::register(&std::ffi::CString::new(a).unwrap());
-                        let ok = unsafe { app.sendAction_to_from(sel, None, None) };
-                        eprintln!("hush: action {a} handled={ok}");
+        dev_steps_after(secs, script.split(';').map(String::from).collect());
+    }
+}
+
+fn dev_steps_after(secs: f64, steps: Vec<String>) {
+    let steps = RefCell::new(Some(steps));
+    let block = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+        if let Some(s) = steps.borrow_mut().take() {
+            run_dev_steps(s);
+        }
+    });
+    unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+}
+
+fn run_dev_steps(steps: Vec<String>) {
+    let mtm = MainThreadMarker::new().unwrap();
+    for (i, step) in steps.iter().enumerate() {
+        let Some(w) = front_window() else { return };
+        match step.split_once(':') {
+            Some(("wait", secs)) => return dev_steps_after(secs.parse().unwrap_or(1.0), steps[i + 1..].to_vec()),
+            Some((kind @ ("shot" | "shotlast"), path)) => {
+                let target = if kind == "shotlast" { windows().last().cloned().unwrap_or(w) } else { w };
+                let rest = steps[i + 1..].to_vec();
+                return crate::devshot::shot(target.window(), path.to_string(), move || run_dev_steps(rest));
+            }
+            Some(("private", u)) => {
+                let p = new_window(mtm, true, false);
+                p.window().setFrame_display(w.window().frame(), true);
+                p.open_in_new_tab(u, true);
+                p.show();
+            }
+            Some(("size", wh)) => if let Some((a, b)) = wh.split_once('x').and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?))) {
+                let (nw, f) = (w.window(), w.window().frame());
+                nw.setFrame_display(NSRect::new(NSPoint::new(f.origin.x, f.origin.y + f.size.height - b), NSSize::new(a, b)), true);
+            },
+            Some(("popup", id)) => if let Some(t) = w.active_tab() { crate::ext::perform_action(id, &t) },
+            Some(("open", u)) => w.open_in_new_tab(u, true),
+            Some(("options", id)) => crate::ext::open_options(id),
+            Some(("popupstate", id)) => if let Some(t) = w.active_tab() { crate::ext::debug_popup(id, &t) },
+            Some(("sitedata", _)) => crate::privacy::print_site_data(),
+            Some(("js", code)) => if let Some(wv) = w.active_webview() {
+                let print = RcBlock::new(|r: *mut AnyObject, e: *mut NSError| {
+                    let r = unsafe { r.as_ref() }.map(|o| o.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_else(|| format!("{o:?}")));
+                    let e = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
+                    eprintln!("hush: js result={r:?} err={e:?}");
+                });
+                unsafe { wv.evaluateJavaScript_completionHandler(&NSString::from_str(code), Some(&print)) }
+            },
+            Some(("action", a)) => {
+                let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+                let sel = Sel::register(&std::ffi::CString::new(a).unwrap());
+                let ok = unsafe { app.sendAction_to_from(sel, None, None) };
+                eprintln!("hush: action {a} handled={ok}");
+            }
+            Some(("menu", _)) => {
+                let m = overflow_menu(MainThreadMarker::new().unwrap(), false);
+                let privacy = m.itemWithTitle(ns_string!("Privacy")).and_then(|i| i.submenu());
+                if let Some(p) = privacy {
+                    p.update();
+                    for i in p.itemArray().iter() {
+                        if i.isSeparatorItem() { continue; }
+                        let sub = i.submenu().map(|sm| sm.itemArray().iter().map(|x| x.title().to_string()).collect::<Vec<_>>());
+                        eprintln!("hush: menu [{}] {} enabled={} {:?}", if i.state() == objc2_app_kit::NSControlStateValueOn { "x" } else { " " }, i.title(), i.isEnabled(), sub.unwrap_or_default());
                     }
-                    Some(("menu", _)) => {
-                        let m = overflow_menu(MainThreadMarker::new().unwrap(), false);
-                        let privacy = m.itemWithTitle(ns_string!("Privacy")).and_then(|i| i.submenu());
-                        if let Some(p) = privacy {
-                            p.update();
-                            for i in p.itemArray().iter() {
-                                if i.isSeparatorItem() { continue; }
-                                let sub = i.submenu().map(|sm| sm.itemArray().iter().map(|x| x.title().to_string()).collect::<Vec<_>>());
-                                eprintln!("hush: menu [{}] {} enabled={} {:?}", if i.state() == objc2_app_kit::NSControlStateValueOn { "x" } else { " " }, i.title(), i.isEnabled(), sub.unwrap_or_default());
-                            }
-                        }
-                    }
-                    Some(("quit", _)) => NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).terminate(None),
-                    _ => {}
                 }
             }
-        });
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+            Some(("quit", _)) => NSApplication::sharedApplication(mtm).terminate(None),
+            _ => {}
+        }
     }
 }
 
@@ -471,14 +511,15 @@ fn start_timers(_mtm: MainThreadMarker) {
 
 // ---------------- shared WebKit config ----------------
 
-fn init_shared(mtm: MainThreadMarker) {
+/// A content controller with Hush's own scripts and message handler. `extensions`: for windows that have
+/// extensions (not private ones), with the `chrome` alias their externally connectable pages need.
+fn hush_content_controller(mtm: MainThreadMarker, msg: &MessageHandler, extensions: bool) -> Retained<WKUserContentController> {
     let ucc = unsafe { WKUserContentController::new(mtm) };
-    let msg = MessageHandler::new(mtm);
     unsafe {
         // The browser<->hush:// bridge lives in a private content world, so web pages never see
         // window.webkit (real Safari doesn't expose it; its presence identifies Hush).
         let hush_world = WKContentWorld::worldWithName(ns_string!("hush"), mtm);
-        ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*msg), &hush_world, ns_string!("hush"));
+        ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(msg), &hush_world, ns_string!("hush"));
         let bridge = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
             WKUserScript::alloc(mtm),
             ns_string!("if(location.protocol==='hush:'){document.addEventListener('hush-msg',e=>{try{window.webkit.messageHandlers.hush.postMessage(JSON.parse(e.detail))}catch(x){}})}"),
@@ -513,7 +554,19 @@ fn init_shared(mtm: MainThreadMarker) {
             &WKContentWorld::defaultClientWorld(mtm),
         );
         ucc.addUserScript(&referrer);
+        if let Some(src) = extensions.then(crate::ext::chrome_alias_script).flatten() {
+            let alias = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(&src), WKUserScriptInjectionTime::AtDocumentStart, false);
+            ucc.addUserScript(&alias);
+        }
     }
+    ucc
+}
+
+fn init_shared(mtm: MainThreadMarker) {
+    let msg = MessageHandler::new(mtm);
+    let ucc = hush_content_controller(mtm, &msg, true);
+    let private_ucc = hush_content_controller(mtm, &msg, false);
+    crate::privacy::follow(&private_ucc);
     let id = store::settings().data_store_id.unwrap_or_else(|| {
         let id = NSUUID::new().UUIDString().to_string();
         store::update_settings(|s| s.data_store_id = Some(id.clone()));
@@ -525,9 +578,39 @@ fn init_shared(mtm: MainThreadMarker) {
     let scheme = SchemeHandler::new(mtm);
     let downloads = DownloadDelegate::new(mtm);
     SHARED.with(|s| {
-        let _ = s.set(Shared { ucc, store, scheme, downloads });
+        let _ = s.set(Shared { ucc, private_ucc, store, scheme, downloads });
     });
     std::mem::forget(msg);
+}
+
+/// The one process pool every tab uses, set to keep a spare web content process running: a new tab then
+/// takes it instead of waiting for one to launch (about 35 ms off the tab's first commit, for about 8 MB
+/// while idle). `_WKProcessPoolConfiguration` is private API, so each selector is checked first. If one
+/// is missing, or HUSH_NO_PREWARM is set, this is None and tabs keep WebKit's default pool, as before.
+fn prewarming_pool() -> Option<Retained<AnyObject>> {
+    thread_local! { static POOL: OnceCell<Option<Retained<AnyObject>>> = const { OnceCell::new() }; }
+    POOL.with(|pool| {
+        pool.get_or_init(|| {
+            if std::env::var_os("HUSH_NO_PREWARM").is_some() {
+                return None;
+            }
+            let config_class = AnyClass::get(c"_WKProcessPoolConfiguration")?;
+            let pool_class = AnyClass::get(c"WKProcessPool")?;
+            if config_class.instance_method(sel!(setPrewarmsProcessesAutomatically:)).is_none()
+                || pool_class.instance_method(sel!(_initWithConfiguration:)).is_none()
+            {
+                return None;
+            }
+            unsafe {
+                let config: Option<Retained<AnyObject>> = msg_send![config_class, new];
+                let config = config?;
+                let _: () = msg_send![&*config, setPrewarmsProcessesAutomatically: true];
+                let pool: Allocated<AnyObject> = msg_send![pool_class, alloc];
+                msg_send![pool, _initWithConfiguration: &*config]
+            }
+        })
+        .clone()
+    })
 }
 
 pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
@@ -536,7 +619,10 @@ pub fn web_config(private: bool) -> Retained<WKWebViewConfiguration> {
         let sh = s.get().expect("shared config");
         unsafe {
             let cfg = WKWebViewConfiguration::new(mtm);
-            cfg.setUserContentController(&sh.ucc);
+            if let Some(pool) = prewarming_pool() {
+                let _: () = msg_send![&*cfg, setProcessPool: &*pool];
+            }
+            cfg.setUserContentController(if private { &sh.private_ucc } else { &sh.ucc });
             if private {
                 let ephemeral = WKWebsiteDataStore::nonPersistentDataStore(mtm);
                 crate::privacy::harden_store(&ephemeral);
@@ -577,24 +663,37 @@ define_class!(
             unsafe {
                 let req = task.request();
                 let Some(url) = req.URL() else { return };
-                let html = newtab_html();
-                let data = NSData::with_bytes(html.as_bytes());
-                let resp = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
-                    NSURLResponse::alloc(), &url, Some(ns_string!("text/html")), data.length() as isize, Some(ns_string!("utf-8")));
-                task.didReceiveResponse(&resp);
-                task.didReceiveData(&data);
-                task.didFinish();
+                let s = url.absoluteString().map(|s| s.to_string()).unwrap_or_default();
+                if let Some(q) = crate::search::query_of(&s) {
+                    crate::search::start(task, &url, q);
+                    return;
+                }
+                respond(task, &url, &newtab_html());
             }
         }
 
         #[unsafe(method(webView:stopURLSchemeTask:))]
-        fn stop(&self, _wv: &WKWebView, _task: &ProtocolObject<dyn WKURLSchemeTask>) {}
+        fn stop(&self, _wv: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            crate::search::stopped(task);
+        }
     }
 );
 
 impl SchemeHandler {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+/// Answer a hush:// scheme task with an HTML page.
+pub fn respond(task: &ProtocolObject<dyn WKURLSchemeTask>, url: &NSURL, html: &str) {
+    let data = NSData::with_bytes(html.as_bytes());
+    unsafe {
+        let resp = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
+            NSURLResponse::alloc(), url, Some(ns_string!("text/html")), data.length() as isize, Some(ns_string!("utf-8")));
+        task.didReceiveResponse(&resp);
+        task.didReceiveData(&data);
+        task.didFinish();
     }
 }
 

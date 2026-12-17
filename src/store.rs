@@ -3,6 +3,7 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::path::PathBuf;
 
 pub const PROFILE: &str = "root";
@@ -43,7 +44,7 @@ fn load_from<T: for<'de> Deserialize<'de> + Default>(dir: &std::path::Path, name
 }
 
 /// Like `load_from` for settings, but keeps identity-critical fields (store IDs, import flags,
-/// disabled extensions) from a damaged file when they are individually still readable.
+/// disabled extensions, extension site access) from a damaged file when they are individually still readable.
 fn load_settings_from(dir: &std::path::Path) -> Settings {
     let path = dir.join("settings.json");
     let raw = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
@@ -58,6 +59,8 @@ fn load_settings_from(dir: &std::path::Path) -> Settings {
             s.imported_helium = field("imported_helium").and_then(|x| x.as_bool()).unwrap_or(d.imported_helium);
             s.extensions_imported = field("extensions_imported").and_then(|x| x.as_bool()).unwrap_or(d.extensions_imported);
             s.disabled_extensions = field("disabled_extensions").and_then(|x| serde_json::from_value(x).ok()).unwrap_or(d.disabled_extensions);
+            // Site-access limits narrow what extensions may touch; losing them would widen access.
+            s.ext_site_access = field("ext_site_access").and_then(|x| serde_json::from_value(x).ok()).unwrap_or(d.ext_site_access);
         }
     }
     s
@@ -131,6 +134,17 @@ pub struct Session {
     pub active: usize,
 }
 
+/// Which sites an extension may run on (see ext.rs). An extension with no entry gets its default.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct SiteAccess {
+    /// Every site the extension asks for. Off: only `hosts`; its requests for all sites are denied.
+    #[serde(default)]
+    pub all: bool,
+    /// Hostnames the extension may run on when `all` is off.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
     #[serde(default)]
@@ -147,6 +161,9 @@ pub struct Settings {
     pub blocker_allowlist: Vec<String>,
     #[serde(default)]
     pub disabled_extensions: Vec<String>,
+    /// Per-extension site access, by extension id.
+    #[serde(default)]
+    pub ext_site_access: std::collections::BTreeMap<String, SiteAccess>,
     /// WebRTC (RTCPeerConnection). Off: sites can't use STUN to learn your IP; video calls won't work.
     #[serde(default)]
     pub allow_webrtc: bool,
@@ -179,6 +196,7 @@ impl Default for Settings {
             show_bookmarks_bar: true,
             blocker_allowlist: Vec::new(),
             disabled_extensions: Vec::new(),
+            ext_site_access: std::collections::BTreeMap::new(),
             allow_webrtc: false,
             clear_on_quit: false,
             keep_site_data: Vec::new(),
@@ -189,28 +207,38 @@ impl Default for Settings {
 }
 
 thread_local! {
-    static BOOKMARKS: RefCell<Option<Bookmark>> = const { RefCell::new(None) };
+    static BOOKMARKS: RefCell<Option<Rc<Bookmark>>> = const { RefCell::new(None) };
     static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
     static HISTORY: RefCell<Option<Connection>> = const { RefCell::new(None) };
 }
 
+/// A copy of the bookmark tree. To only read it, `with_bookmarks` avoids the copy.
 pub fn bookmarks() -> Bookmark {
-    BOOKMARKS.with(|b| {
-        b.borrow_mut()
-            .get_or_insert_with(|| {
-                let mut root: Bookmark = load("bookmarks.json");
-                if root.name.is_empty() {
-                    root.name = "Bookmarks Bar".into();
-                }
-                root
-            })
-            .clone()
-    })
+    with_bookmarks(Bookmark::clone)
+}
+
+/// Run `f` on the bookmark tree (loaded on first use), without copying it. No borrow of the cache is
+/// held while `f` runs (it gets a shared snapshot), so `f` may call `with_bookmarks`, `bookmarks` or
+/// even `set_bookmarks`; a `set_bookmarks` inside `f` is not visible to the `&Bookmark` `f` already has.
+pub fn with_bookmarks<R>(f: impl FnOnce(&Bookmark) -> R) -> R {
+    let root = BOOKMARKS.with(|b| {
+        if let Some(r) = b.borrow().as_ref() {
+            return Rc::clone(r);
+        }
+        let mut root: Bookmark = load("bookmarks.json");
+        if root.name.is_empty() {
+            root.name = "Bookmarks Bar".into();
+        }
+        let root = Rc::new(root);
+        *b.borrow_mut() = Some(Rc::clone(&root));
+        root
+    });
+    f(&root)
 }
 
 pub fn set_bookmarks(root: Bookmark) {
     save("bookmarks.json", &root);
-    BOOKMARKS.with(|b| *b.borrow_mut() = Some(root));
+    BOOKMARKS.with(|b| *b.borrow_mut() = Some(Rc::new(root)));
 }
 
 pub fn settings() -> Settings {
@@ -310,19 +338,8 @@ pub fn suggest(q: &str, limit: usize) -> Vec<Suggestion> {
         return vec![];
     }
     let ql = q.to_lowercase();
-    let mut out: Vec<Suggestion> = Vec::new();
-    let root = bookmarks();
-    let mut flat = vec![];
-    root.flatten(&mut flat);
-    for b in flat {
-        let u = b.url.as_deref().unwrap_or("");
-        if b.name.to_lowercase().contains(&ql) || strip_scheme(u).starts_with(&ql) {
-            out.push(Suggestion { title: b.name.clone(), url: u.into() });
-            if out.len() >= 2 {
-                break;
-            }
-        }
-    }
+    // Called on every keystroke: look at the bookmarks in place instead of copying the whole tree.
+    let mut out: Vec<Suggestion> = with_bookmarks(|root| bookmark_matches(root, &ql));
     let like = format!("%{}%", q.replace(['%', '_'], ""));
     let prefix_a = format!("https://{}%", q);
     let prefix_b = format!("https://www.{}%", q);
@@ -351,6 +368,17 @@ pub fn suggest(q: &str, limit: usize) -> Vec<Suggestion> {
     out
 }
 
+/// The first two bookmarks whose name contains `ql` or whose address starts with it (`ql` is lower-case).
+fn bookmark_matches(root: &Bookmark, ql: &str) -> Vec<Suggestion> {
+    let mut flat = vec![];
+    root.flatten(&mut flat);
+    flat.into_iter()
+        .filter(|b| b.name.to_lowercase().contains(ql) || strip_scheme(b.url.as_deref().unwrap_or("")).starts_with(ql))
+        .take(2)
+        .map(|b| Suggestion { title: b.name.clone(), url: b.url.clone().unwrap_or_default() })
+        .collect()
+}
+
 fn strip_scheme(u: &str) -> String {
     let u = u.split_once("://").map(|x| x.1).unwrap_or(u);
     u.strip_prefix("www.").unwrap_or(u).to_lowercase()
@@ -369,6 +397,30 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn bookmarks_are_matched_in_place() {
+        let leaf = |name: &str, url: &str| Bookmark { name: name.into(), url: Some(url.into()), children: vec![] };
+        let tree = Bookmark {
+            name: "Bookmarks Bar".into(),
+            url: None,
+            children: vec![
+                leaf("Rust Docs", "https://www.rust-lang.org/"),
+                Bookmark { name: "Folder".into(), url: None, children: vec![leaf("Hush", "https://hush.example/"), leaf("Other", "https://rustacean.net/x"), leaf("Rusty", "https://c.example/")] },
+            ],
+        };
+        // Seed the in-memory copy (the real one would load the profile's bookmarks.json).
+        BOOKMARKS.with(|b| *b.borrow_mut() = Some(Rc::new(tree.clone())));
+        let hits = with_bookmarks(|root| bookmark_matches(root, "rust"));
+        // Name contains it, or the address (minus scheme and www.) starts with it; two at most, in tree order.
+        assert_eq!(hits.iter().map(|s| (s.title.as_str(), s.url.as_str())).collect::<Vec<_>>(), [("Rust Docs", "https://www.rust-lang.org/"), ("Other", "https://rustacean.net/x")]);
+        assert_eq!(with_bookmarks(|root| bookmark_matches(root, "hush.ex")).len(), 1);
+        assert!(with_bookmarks(|root| bookmark_matches(root, "nothing")).is_empty());
+        assert_eq!(bookmarks().children.len(), tree.children.len(), "bookmarks() still hands out a copy");
+        assert!(with_bookmarks(|root| root.contains_url("https://c.example/")));
+        // Re-entrant use doesn't trip the cache's RefCell (a panic would abort the browser).
+        assert_eq!(with_bookmarks(|outer| with_bookmarks(|inner| outer.children.len() + bookmarks().children.len() + inner.children.len())), 3 * tree.children.len());
     }
 
     #[test]
@@ -395,12 +447,13 @@ mod tests {
         let d = tmpdir("type");
         std::fs::write(
             d.join("settings.json"),
-            br#"{"extension_store_id":"ABC","disabled_extensions":["x"],"imported_helium":true,"blocker_allowlist":null}"#,
+            br#"{"extension_store_id":"ABC","disabled_extensions":["x"],"ext_site_access":{"e1":{"all":false,"hosts":["a.com"]}},"imported_helium":true,"blocker_allowlist":null}"#,
         )
         .unwrap();
         let s = load_settings_from(&d);
         assert_eq!(s.extension_store_id.as_deref(), Some("ABC"));
         assert_eq!(s.disabled_extensions, vec!["x".to_string()]);
+        assert_eq!(s.ext_site_access["e1"], SiteAccess { all: false, hosts: vec!["a.com".into()] });
         assert!(s.imported_helium && s.https_only);
         assert!(d.join("settings.json.bad").exists());
         std::fs::remove_dir_all(&d).ok();

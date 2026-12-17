@@ -136,9 +136,16 @@ impl SuggestView {
         (i >= 0.0 && (i as usize) < n).then_some(i as usize)
     }
 
-    pub fn set_rows(&self, rows: Vec<Row>) {
-        *self.ivars().rows.borrow_mut() = rows;
-        self.ivars().selected.set(0);
+    /// Replace the rows. The selection goes back to the first one, unless `keep_selection` keeps
+    /// the row the user moved to: the same address wherever it now sits, else the first row (so
+    /// Return never opens a different page than the one that was highlighted).
+    pub fn set_rows(&self, rows: Vec<Row>, keep_selection: bool) {
+        let mut cur = self.ivars().rows.borrow_mut();
+        let picked = keep_selection.then(|| cur.get(self.ivars().selected.get()).map(|r| r.url.clone())).flatten();
+        let selected = picked.and_then(|u| rows.iter().position(|r| r.url == u)).unwrap_or(0);
+        *cur = rows;
+        drop(cur);
+        self.ivars().selected.set(selected);
         self.setNeedsDisplay(true);
     }
 
