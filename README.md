@@ -171,6 +171,22 @@ What changed:
 - **Heavy extensions:** extensions that inject huge scripts into every frame now run only on sites you allow.
 - Smaller fixes: a debounced suggestion list, cached favicons, and a 10 s timeout on upgraded loads.
 
+### Memory
+
+Measured on 18 Dec 2026 on an 8 GB M3 MacBook (macOS 26.6) with `footprint`, which reports the same number as Activity Monitor's Memory column. Each total is the whole app: Hush plus the WebKit page, GPU and network processes macOS assigns to it, and Chrome plus its renderer, GPU and utility processes. Fresh profiles, no extensions, two interleaved rounds, three samples per round 40 to 80 s after launch.
+
+| Test | Hush | Chrome |
+|---|---|---|
+| Reopen a 10-tab session | **139 MB** | 1,782 MB |
+| Same 5 pages open and loaded | 1,250 MB | **1,133 MB** |
+| Browser process alone, with those 5 pages | **34 MB** | 146 MB |
+
+- **Reopen a 10-tab session:** Hush restores its saved session and loads only the active tab (Hacker News). The other nine load when you click them. Chrome was given the same 10 URLs at launch and loaded all of them.
+- **Same 5 pages:** Hacker News, Wikipedia, GitHub, NYT and YouTube, all loaded. The pages take most of the memory here, and WebKit pages cost about 10% more than Chrome's, even with Hush's blocker on.
+- **Everyday use:** my own profile with 4 tabs, sampled every 10 s for 5 minutes: 418 to 420 MB in total, 153 MB of it for the Hush process.
+
+Hush saves memory by not keeping pages it doesn't need: sessions restore lazily, and idle tabs are freed after 20 minutes (see [Tabs that scale](#tabs-that-scale)).
+
 ## Keyboard shortcuts
 
 | Action | Keys |
